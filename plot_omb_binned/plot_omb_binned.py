@@ -3,10 +3,12 @@
 O-B statistics (SD, mean, ...) as a function of a binned x variable, in the style of
 Okamoto et al. (2017, QJRMS 143:1517, Fig. 5): one curve per statistic and per sample
 filter on the left axis, and the log10 number of samples per bin as grey bars on the
-right axis. Default x variable: symmetric cloud impact
-    CA = (|B - Bclr| + |O - Bclr|) / 2           (Okamoto et al. 2014)
-with Bclr either the clear-sky H(x) in the file (ca.method: clear_sky_hofx) or a fixed
-value per channel (ca.method: fixed -> file names get "-fixedBclr").
+right axis. Default x variable: cloud effect CA (B, O, Bclr without bias correction),
+ca.method (file names get "-O14" / "-H16" / "-S26"):
+    O14 (default): CA = [max(Bclr-B,0) + max(Bclr-O,0)]/2, Bclr = ClearSkyHofX
+    H16:           same, Bclr = fixed value per channel (ca.fixed_bclr)
+    S26:           CA = max(max(Bclr-B,0), max(Bclr-O,0)), Bclr = ca.s26_bclr
+                   (clear_sky_hofx | fixed; "-S26-fixedBclr" for fixed)
 
 Inputs: IODA obsout files (ObsValue, hofx, EffectiveQC, EffectiveError, ObsBias,
 ClearSkyHofX groups of brightnessTemperature), many cycles, one or more experiments.
@@ -85,8 +87,8 @@ def register_stat(name):
 #         hofx_raw (never bias-corrected), clr (clear-sky H(x), raw), err, qc
 @register_var("CA", "CA (K)", needs=("clr",))
 def _v_ca(d):
-    """symmetric cloud impact, without bias correction"""
-    return 0.5 * (np.abs(d["hofx_raw"] - d["clr"]) + np.abs(d["obs"] - d["clr"]))
+    """cloud effect without bias correction, ca.method O14 | H16 | S26 (compute_ca)"""
+    return compute_ca(d["hofx_raw"], d["obs"], d["clr"], CA_METHOD)
 
 
 @register_var("cloud_obs", "Bclr − O (K)", needs=("clr",))
@@ -222,23 +224,81 @@ def bias_text(cfg):
 
 DEFAULT_FIXED_BCLR = {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}   # K (btlim of SymmCldImpact)
 
+# ca.method -> (how model and observation cloud effects are combined, default Bclr source)
+#   O14: mean, Bclr = ClearSkyHofX   (one-sided variant of Okamoto et al. 2014)
+#   H16: mean, Bclr = fixed_bclr     (Harnisch et al. 2016, BT_lim per channel)
+#   S26: max,  Bclr = ca.s26_bclr    (Shi et al. 2026; clear_sky_hofx or fixed)
+CA_METHODS = {"O14": "mean", "H16": "mean", "S26": "max"}
+
+
+def ca_method(cfg):
+    """ca.method: O14 (default) | H16 | S26"""
+    m = str((cfg.get("ca", {}) or {}).get("method", "O14")).upper()
+    if m not in CA_METHODS:
+        raise ValueError(f"ca.method must be one of {list(CA_METHODS)}, not {m}")
+    return m
+
 
 def clr_settings(cfg):
-    """(method, {ch: Bclr}) for the clear-sky BT used by CA and other cloud variables:
+    """(source, {ch: Bclr}) of the clear-sky BT used for CA:
     clear_sky_hofx -> Bclr = <clear_sky_group>/brightnessTemperature from the file
     fixed          -> Bclr = one fixed value per channel (ca.fixed_bclr)"""
     c = cfg.get("ca", {}) or {}
-    method = str(c.get("method", "clear_sky_hofx")).lower()
-    if method not in ("clear_sky_hofx", "fixed"):
-        raise ValueError(f"ca.method must be clear_sky_hofx or fixed, not {method}")
+    m = ca_method(cfg)
+    if m == "O14":
+        source = "clear_sky_hofx"
+    elif m == "H16":
+        source = "fixed"
+    else:
+        source = str(c.get("s26_bclr", "clear_sky_hofx")).lower()
+        if source not in ("clear_sky_hofx", "fixed"):
+            raise ValueError(f"ca.s26_bclr must be clear_sky_hofx or fixed, not {source}")
     fixed = c.get("fixed_bclr") or DEFAULT_FIXED_BCLR
-    return method, {int(k): float(v) for k, v in fixed.items()}
+    return source, {int(k): float(v) for k, v in fixed.items()}
+
+
+def compute_ca(b, o, c, method):
+    """cloud effect from model BT b, observed BT o and clear-sky BT c (all without bias
+    correction); only BT colder than Bclr counts:
+      mean (O14, H16): [max(c - b, 0) + max(c - o, 0)] / 2
+      max  (S26):       max(max(c - b, 0), max(c - o, 0))"""
+    cm, co = np.maximum(c - b, 0.0), np.maximum(c - o, 0.0)
+    if CA_METHODS[method] == "max":
+        return np.maximum(cm, co)
+    return 0.5 * (cm + co)
+
+
+def _ca_text(cfg, channels):
+    """(title text, file-name suffix) describing ca.method and Bclr"""
+    m = ca_method(cfg)
+    form = ("max[max(Bclr−B,0), max(Bclr−O,0)]" if CA_METHODS[m] == "max"
+            else "[max(Bclr−B,0) + max(Bclr−O,0)]/2")
+    source, fixed = clr_settings(cfg)
+    if source == "fixed":
+        vals = ", ".join(f"ch{ch} {fixed[ch]:g}" for ch in channels if ch in fixed)
+        btxt = f"Bclr fixed ({vals} K)"
+    else:
+        btxt = f"Bclr = {cfg.get('clear_sky_group', 'ClearSkyHofX')}"
+    tag = f"-{m}" + ("-fixedBclr" if m == "S26" and source == "fixed" else "")
+    return f"CA ({m}) = {form}, {btxt}", tag
+
+
+CA_METHOD = "O14"    # set from ca.method in main()
+
+
+def uses_ca(cfg):
+    names = [cfg["x"]["var"]]
+    for f in (cfg.get("filters") or {}).values():
+        names += [c.get("var") for c in f.get("conditions") or []]
+    return "CA" in names
 
 
 def clr_text(cfg, channels):
-    """(title text, file-name suffix) describing Bclr"""
-    method, fixed = clr_settings(cfg)
-    if method == "fixed":
+    """(title text, file-name suffix): ca.method and Bclr if CA is used, else Bclr only"""
+    if uses_ca(cfg):
+        return _ca_text(cfg, channels)
+    source, fixed = clr_settings(cfg)
+    if source == "fixed":
         vals = ", ".join(f"ch{ch} {fixed[ch]:g}" for ch in channels if ch in fixed)
         return f"Bclr fixed ({vals} K)", "-fixedBclr"
     return f"Bclr = {cfg.get('clear_sky_group', 'ClearSkyHofX')}", ""
@@ -529,7 +589,7 @@ def plot(results, exps, channels, cfg, filters, ncyc, models):
         fig.legend(list(handles.values()), list(handles.keys()), loc="lower center",
                    bbox_to_anchor=(0.5, -0.06), **leg)
     bw = per_channel(cfg["x"].get("bin_width"), channels[0], 1.0)
-    ctxt = (f"\n{xvar}: {clr_text(cfg, channels)[0]}, no bias correction"
+    ctxt = (f"\n{clr_text(cfg, channels)[0]}, no bias correction"
             if "clr" in needed_inputs(cfg) else "")
     fig.suptitle(f"AHI Himawari-9 O−B statistics vs {xvar}  ({ncyc} cycles, lead "
                  f"{cfg.get('lead', 0)}h)\n{bias_text(cfg)[0]};  {xvar} bins {bw:g} K;  "
@@ -601,6 +661,8 @@ def main():
         if cv["filter"] not in filters:
             raise KeyError(f"curve filter '{cv['filter']}' not defined under filters")
     need = needed_inputs(cfg)
+    global CA_METHOD
+    CA_METHOD = ca_method(cfg)
     method, fixed = clr_settings(cfg)
     ctxt, ctag = clr_text(cfg, channels) if "clr" in need else ("", "")
     if "clr" in need and method == "fixed":

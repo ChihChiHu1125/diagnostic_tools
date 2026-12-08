@@ -9,9 +9,10 @@ Multi-cycle OmB / normalized-OmB distribution for Himawari AHI channels.
                     default, so raw H(x) = hofx - ObsBias)
   normalized OmB = OmB / EffectiveError/brightnessTemperature
   selection      : EffectiveQC/brightnessTemperature == qc_value (default 0)
-  CA             = (|B - Bclr| + |O - Bclr|) / 2, symmetric cloud impact (Okamoto et al.
-                   2014), B = H(x) and Bclr = ClearSkyHofX, both WITHOUT bias correction,
-                   or Bclr = fixed value per channel (ca.method: fixed)
+  CA             = cloud effect, ca.method (B, O, Bclr all WITHOUT bias correction):
+                     O14 (default): [max(Bclr-B,0) + max(Bclr-O,0)]/2, Bclr = ClearSkyHofX
+                     H16:           same, Bclr = fixed value per channel (ca.fixed_bclr)
+                     S26:           max(max(Bclr-B,0), max(Bclr-O,0)), Bclr = ca.s26_bclr
 
 Figures (<tag> = BC|noBC_<first cycle>-<last cycle>_<lead>hr):
   <prefix>_OmB_<tag>        OmB histogram, one panel per channel
@@ -102,26 +103,67 @@ def bias_text(cfg):
 
 DEFAULT_FIXED_BCLR = {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}   # K (btlim of SymmCldImpact)
 
+# ca.method -> (how model and observation cloud effects are combined, default Bclr source)
+#   O14: mean, Bclr = ClearSkyHofX   (one-sided variant of Okamoto et al. 2014)
+#   H16: mean, Bclr = fixed_bclr     (Harnisch et al. 2016, BT_lim per channel)
+#   S26: max,  Bclr = ca.s26_bclr    (Shi et al. 2026; clear_sky_hofx or fixed)
+CA_METHODS = {"O14": "mean", "H16": "mean", "S26": "max"}
+
+
+def ca_method(cfg):
+    """ca.method: O14 (default) | H16 | S26"""
+    m = str((cfg.get("ca", {}) or {}).get("method", "O14")).upper()
+    if m not in CA_METHODS:
+        raise ValueError(f"ca.method must be one of {list(CA_METHODS)}, not {m}")
+    return m
+
 
 def clr_settings(cfg):
-    """(method, {ch: Bclr}) for the clear-sky BT in CA:
+    """(source, {ch: Bclr}) of the clear-sky BT used for CA:
     clear_sky_hofx -> Bclr = <clear_sky_group>/brightnessTemperature from the file
     fixed          -> Bclr = one fixed value per channel (ca.fixed_bclr)"""
     c = cfg.get("ca", {}) or {}
-    method = str(c.get("method", "clear_sky_hofx")).lower()
-    if method not in ("clear_sky_hofx", "fixed"):
-        raise ValueError(f"ca.method must be clear_sky_hofx or fixed, not {method}")
+    m = ca_method(cfg)
+    if m == "O14":
+        source = "clear_sky_hofx"
+    elif m == "H16":
+        source = "fixed"
+    else:
+        source = str(c.get("s26_bclr", "clear_sky_hofx")).lower()
+        if source not in ("clear_sky_hofx", "fixed"):
+            raise ValueError(f"ca.s26_bclr must be clear_sky_hofx or fixed, not {source}")
     fixed = c.get("fixed_bclr") or DEFAULT_FIXED_BCLR
-    return method, {int(k): float(v) for k, v in fixed.items()}
+    return source, {int(k): float(v) for k, v in fixed.items()}
+
+
+def compute_ca(b, o, c, method):
+    """cloud effect from model BT b, observed BT o and clear-sky BT c (all without bias
+    correction); only BT colder than Bclr counts:
+      mean (O14, H16): [max(c - b, 0) + max(c - o, 0)] / 2
+      max  (S26):       max(max(c - b, 0), max(c - o, 0))"""
+    cm, co = np.maximum(c - b, 0.0), np.maximum(c - o, 0.0)
+    if CA_METHODS[method] == "max":
+        return np.maximum(cm, co)
+    return 0.5 * (cm + co)
+
+
+def _ca_text(cfg, channels):
+    """(title text, file-name suffix) describing ca.method and Bclr"""
+    m = ca_method(cfg)
+    form = ("max[max(Bclr−B,0), max(Bclr−O,0)]" if CA_METHODS[m] == "max"
+            else "[max(Bclr−B,0) + max(Bclr−O,0)]/2")
+    source, fixed = clr_settings(cfg)
+    if source == "fixed":
+        vals = ", ".join(f"ch{ch} {fixed[ch]:g}" for ch in channels if ch in fixed)
+        btxt = f"Bclr fixed ({vals} K)"
+    else:
+        btxt = f"Bclr = {cfg.get('clear_sky_group', 'ClearSkyHofX')}"
+    tag = f"-{m}" + ("-fixedBclr" if m == "S26" and source == "fixed" else "")
+    return f"CA ({m}) = {form}, {btxt}", tag
 
 
 def clr_text(cfg, channels):
-    """(title text, file-name suffix) describing Bclr"""
-    method, fixed = clr_settings(cfg)
-    if method == "fixed":
-        vals = ", ".join(f"ch{ch} {fixed[ch]:g}" for ch in channels if ch in fixed)
-        return f"Bclr fixed ({vals} K)", "-fixedBclr"
-    return f"Bclr = {cfg.get('clear_sky_group', 'ClearSkyHofX')}", ""
+    return _ca_text(cfg, channels)
 
 
 def read_file(path, channels, qc_value, cfg, need_ca=False):
@@ -133,14 +175,14 @@ def read_file(path, channels, qc_value, cfg, need_ca=False):
     `bias.hofx_includes_bias` says whether the hofx group already contains the bias
     (JEDI default: hofx = H(x) + ObsBias).
 
-    need_ca -> also the symmetric cloud impact (Okamoto et al. 2014, 2017 Eq. 1)
-        CA = (|B - Bclr| + |O - Bclr|) / 2
+    need_ca -> also the cloud effect CA (compute_ca, ca.method O14 | H16 | S26)
     always WITHOUT bias correction: B = H(x) without bias, Bclr = clear-sky H(x)
-    (`clear_sky_group`, default ClearSkyHofX; ca.method: clear_sky_hofx) or a fixed
-    value per channel (ca.method: fixed). CA = NaN where Bclr is missing."""
+    (`clear_sky_group`, default ClearSkyHofX) or a fixed value per channel
+    (ca.fixed_bclr), see clr_settings. CA = NaN where Bclr is missing."""
     bc, bgroup, incl = bias_settings(cfg)
     clr_group = cfg.get("clear_sky_group", "ClearSkyHofX")
     clr_method, clr_fixed = clr_settings(cfg)
+    camethod = ca_method(cfg)
     with h5py.File(path, "r") as f:
         chan_list = np.asarray(f["Channel"][:]).astype(int)
         obs = np.asarray(f["ObsValue/" + GROUP_VAR][:], dtype=np.float64)
@@ -190,7 +232,7 @@ def read_file(path, channels, qc_value, cfg, need_ca=False):
             else:
                 c = clr[:, i]
                 c = np.where(_ok(c), c, np.nan)
-            ca = 0.5 * (np.abs(h_raw - c) + np.abs(o - c))
+            ca = compute_ca(h_raw, o, c, camethod)
             d["ca"] = ca[valid]
         out[ch] = d
     return out
@@ -389,9 +431,9 @@ def _density_colorbar(fig, mesh, axes, ncols, llo, lhi, normalize):
 
 
 def plot_cloud_impact(data, exps, cfg, ncycles):
-    """Density plot of the symmetric cloud impact CA (x) and O-B (y) after Okamoto
+    """Density plot of the cloud impact CA (x) and O-B (y) after Okamoto
     (2017, QJRMS 143:1517, Figs 3-4); colour = log10(number per bin).
-    CA = (|B - Bclr| + |O - Bclr|) / 2 is computed without bias correction; O-B
+    CA (ca.method, see compute_ca) is computed without bias correction; O-B
     follows `bias_correction`. Rows = experiments, columns = channels.
     `data` is {label: {ch: {obs, hofx, ca}}}, QC-selected or not (apply_qc)."""
     pcfg = cfg.get("plot", {}) or {}
@@ -469,10 +511,10 @@ def plot_cloud_impact(data, exps, cfg, ncycles):
     qc = (f"EffectiveQC=={cfg.get('qc_value', 0)}" if apply_qc
           else "before QC (all valid obs)")
     extra = (f";  long dashed: |O−B| = {bfac:g} CA for CA > {bca:g} K" if bust else "")
-    fig.suptitle(f"AHI Himawari-9 symmetric cloud impact CA vs O−B  ({qc}, {ncycles} "
+    fig.suptitle(f"AHI Himawari-9 cloud impact CA vs O−B  ({qc}, {ncycles} "
                  f"cycles, lead {cfg.get('lead', 0)}h)\n"
-                 f"O−B: {bias_text(cfg)[0]};  CA = (|B−Bclr|+|O−Bclr|)/2 without bias "
-                 f"correction, {clr_text(cfg, channels)[0]}\ncolour: log10 number in {bw:g} K bins{extra}",
+                 f"O−B: {bias_text(cfg)[0]};  {clr_text(cfg, channels)[0]}, "
+                 f"without bias correction\ncolour: log10 number in {bw:g} K bins{extra}",
                  fontsize=10.5)
     _density_colorbar(fig, mesh, axes, ncols, llo, lhi, normalize)
     return fig
@@ -700,7 +742,7 @@ def main():
         miss = [ch for ch in ca_ch if ch not in fixed]
         if method == "fixed" and miss:
             raise KeyError(f"ca.fixed_bclr has no value for channel(s) {miss}")
-        print("CA: " + clr_text(cfg, ca_ch)[0])
+        print(clr_text(cfg, ca_ch)[0])
 
     all_data, raw_data, ncyc = {}, {}, 0
     for exp in exps:
