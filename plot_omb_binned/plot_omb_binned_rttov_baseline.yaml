@@ -1,0 +1,158 @@
+# plot_omb_binned.yaml — config for plot_omb_binned.py
+# O-B statistics as a function of a binned x variable, after Okamoto (2017, QJRMS
+# 143:1517, Fig. 5).
+# Usage:  python plot_omb_binned.py plot_omb_binned.yaml
+
+# ---------------------------------------------------------------------------
+# Data location (same as plot_omb_dist.yaml)
+#   Placeholders in path_template: {root} {experiment} {cycle}=YYYYMMDDHH {lead}
+#   and any key under `templates`
+# ---------------------------------------------------------------------------
+root: /scratch/users/industry/nea/hucc/regional_mpasjedi
+path_template: "{root}/{experiment}/Verification/fc/mean/{cycle}/{lead}hr/dbOut/obsout_hofx_ahi-cld_himawari9.h5"
+lead: 0
+
+experiments:               # rows of the figure
+  - name: hucc_hofx_forecast_H-rttov-baranQiQs_3km_for_baseline
+    label: RTTOV
+
+cycles:
+  start: 2024091613
+  end: 2024092613
+  interval_hours: 1
+# cycles: [2024091700, 2024091706, 2024091712]
+
+skip_missing: true
+
+# Fast re-plotting: read the binned .txt table of an earlier run instead of the obsout
+# files (no data reading). Plot settings, curves and error_model (incl. a new fit) can
+# be changed; x.range, x.bin_width and the filters must match the run that wrote it.
+# The table is not rewritten; new fitted values go to <...>_fit.txt.
+input:
+  from_table: false
+  table: ./figs/ahi_himawari9_rttov_baseline_O14_OmB-vs-CA-O14_BC_2024091613-2024092613_0hr.txt   # default: the table
+  #                                                                    # this yaml writes
+
+channels: [8, 9, 10, 13]   # columns of the figure
+
+# ---------------------------------------------------------------------------
+# Bias correction of the model BT (written in the title and as BC / noBC in the
+# file names). Variables about clouds (CA, Bclr - O, Bclr - B) never use it.
+# ---------------------------------------------------------------------------
+bias_correction: true
+bias:
+  group: ObsBias
+  hofx_includes_bias: true   # true: hofx = H(x) + ObsBias (JEDI default)
+clear_sky_group: ClearSkyHofX
+
+# Cloud effect CA (B, O, Bclr all WITHOUT bias correction; only BT colder than Bclr counts)
+#   method: O14 -> CA = [max(Bclr - B, 0) + max(Bclr - O, 0)]/2, Bclr = ClearSkyHofX (default;
+#                  one-sided variant of Okamoto et al. 2014)
+#           H16 -> same mean form, Bclr = fixed_bclr[channel]  (Harnisch et al. 2016, BT_lim)
+#           S26 -> CA = max(max(Bclr - B, 0), max(Bclr - O, 0))  (Shi et al. 2026),
+#                  Bclr from s26_bclr: clear_sky_hofx | fixed
+#   Written in the titles; file names get -O14 / -H16 / -S26 (-S26-fixedBclr)
+ca:
+  method: O14
+  s26_bclr: clear_sky_hofx
+  fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}   # default = SymmCldImpact btlim
+
+# ---------------------------------------------------------------------------
+# x axis
+#   var: CA          cloud effect, see ca.method above (default)
+#        cloud_obs   Bclr - O        cloud_model   Bclr - B
+#        obs  hofx  omb
+#   (new variables: add a @register_var function in plot_omb_binned.py)
+#   range / bin_width: one value for all channels or a {channel: value} dict
+# ---------------------------------------------------------------------------
+x:
+  var: CA
+  bin_width: 1.0           # K
+  #range: [0, 60]           # K; e.g. {8: [0, 30], 9: [0, 30], 10: [0, 30], 13: [0, 60]}
+  range:
+    8: [0, 45]
+    9: [0, 55]
+    10: [0, 65]
+    13: [0, 75]
+  # label: "CA (K)"        # optional axis label
+
+# ---------------------------------------------------------------------------
+# Sample filters: name -> label + list of conditions (all must hold).
+#   {type: qc, value: 0}                         EffectiveQC == value (value may be a list)
+#   {type: range, var: obs, min: 230, max: 330}  min <= var <= max (any x variable;
+#                                                either bound optional)
+#   (new filter types: add a @register_filter function in plot_omb_binned.py)
+# ---------------------------------------------------------------------------
+filters:
+  all:
+    label: all valid obs
+    conditions: []
+  QC:
+    label: EffectiveQC==0
+    conditions:
+      - {type: qc, value: 0}
+  # Example, Okamoto (2017) low-BT QC on top of QC:
+  # QC_lowBT:
+  #   label: QC + O >= 230 K
+  #   conditions:
+  #     - {type: qc, value: 0}
+  #     - {type: range, var: obs, min: 230}
+
+# ---------------------------------------------------------------------------
+# Plot
+# ---------------------------------------------------------------------------
+plot:
+  # statistics of O-B drawn as lines: std | mean | rms
+  # (new statistics: add a @register_stat function)
+  stats:
+    - {name: std,  label: SD,   color: tab:red}
+    - {name: mean, label: Mean, color: tab:blue}
+  # one set of lines per filter; thin = first, thick = second (as in Okamoto Fig. 5)
+  curves:
+    - {filter: all, linewidth: 1.0, bar_color: "0.85"}
+    - {filter: QC,  linewidth: 2.5, bar_color: "0.6"}
+  count_bars: true         # grey bars: log10(number) per bin and filter, right axis
+  count_ylim: [0, 7]       # right axis range (log10 number)
+  min_count: 10            # no statistics in bins with fewer samples
+  # ylim: [-25, 30]        # left axis; may be a {channel: [lo, hi]} dict
+  # Piecewise-linear error model (black line, Okamoto Eq. 4 / UFO ObsErrorModelRamp):
+  #   err0 for x <= x0, err1 for x >= x1, linear in between
+  # mode: manual -> the 4 values per channel under `channels` (same for every experiment)
+  #       auto   -> fitted to the binned statistic of each panel (see `fit`)
+  #       both   -> manual solid, auto dashed
+  # The fitted values are printed, written at the top of the .txt table (also as
+  # ObsErrorModelRamp lists), and shown in each panel (show_fit_values).
+  error_model:
+    enabled: true
+    mode: auto
+    label: error model (yaml)
+    show_fit_values: true
+    fit:
+      # filter: QC             # default: filter of the last curve
+      stat: std                # statistic to fit (std | rms | mean)
+      weight: sqrt             # per-bin weight: sqrt(N) | count (N) | equal
+      min_count: 100           # ignore bins with fewer samples
+      # x_max: 40              # ignore bins above this x
+      plateau: envelope        # fit  -> flat part err1 fitted (~ mean of the tail)
+                               # peak -> rise to the highest bin, flat from there on
+                               #         (x1, err1 = position, value of the maximum)
+                               # envelope -> line on or above every bin (curve under the
+                               #         line, plateau touches its top), slope by least
+                               #         squares within that
+      envelope_tol: 0.0        # envelope: allowed excess of a bin over the line
+    channels:                  # manual values (mode: manual | both)
+      8:  {x0: 0.5, x1: 12.0, err0: 1.10, err1: 14.0}
+      9:  {x0: 0.5, x1: 16.0, err0: 3.50, err1: 18.5}
+      10: {x0: 0.5, x1: 19.0, err0: 3.10, err1: 22.5}
+      13: {x0: 0.5, x1: 38.0, err0: 2.56, err1: 39.0}
+  # figsize: [16.2, 8.4]   # default: 3.9 per channel x 3.4 per experiment
+
+# ---------------------------------------------------------------------------
+# Output: <prefix>_OmB-vs-<x.var>_<BC|noBC>_<cycles>_<lead>hr.<format> (+ .txt table)
+# ---------------------------------------------------------------------------
+output:
+  dir: ./figs
+  prefix: ahi_himawari9_rttov_baseline_O14
+  format: png
+  dpi: 150
+  table: true              # also write the binned N / mean / std / rms as text
