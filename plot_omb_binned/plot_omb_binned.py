@@ -453,6 +453,9 @@ def fit_ramp(xc, y, n, fcfg):
       weight: sqrt (default) | count | equal   (per-bin weight)
       min_count: bins with fewer samples are ignored
       x_max: ignore bins above this x (optional)
+      plateau: fit (default) -> err1 and x1 fitted as above (err1 ~ mean of the tail)
+               peak          -> x1, err1 = position and value of the highest bin;
+                                only x0, err0 are fitted, to the bins up to x1
     Returns {x0, x1, err0, err1, rmse} or None."""
     ok = np.isfinite(y) & (n >= max(int(fcfg.get("min_count", 100)), 1))
     if fcfg.get("x_max") is not None:
@@ -461,6 +464,11 @@ def fit_ramp(xc, y, n, fcfg):
         return None
     x, y, n = xc[ok], y[ok], n[ok]
     w = {"count": n, "equal": np.ones_like(n)}.get(fcfg.get("weight", "sqrt"), np.sqrt(n))
+    plateau = str(fcfg.get("plateau", "fit")).lower()
+    if plateau not in ("fit", "peak"):
+        raise ValueError(f"error_model.fit.plateau must be fit or peak, got {plateau!r}")
+    if plateau == "peak":
+        return _fit_ramp_peak(x, y, w)
     best = None
     for i in range(x.size - 1):
         for j in range(i + 1, x.size):
@@ -475,6 +483,33 @@ def fit_ramp(xc, y, n, fcfg):
     sse, x0, x1, e0, e1 = best
     return {"x0": float(x0), "x1": float(x1), "err0": float(e0), "err1": float(e1),
             "rmse": float(np.sqrt(sse / w.sum()))}
+
+
+def _fit_ramp_peak(x, y, w):
+    """ramp that rises to the highest bin and stays flat there: x1, err1 = argmax, max
+    of y; for every x0 < x1, err0 = weighted least squares of
+    y - err1 t = err0 (1 - t) over the bins x <= x1; the x0 with smallest error wins.
+    rmse is over all bins used (the tail too)."""
+    k = int(np.argmax(y))
+    x1, e1 = float(x[k]), float(y[k])
+    best = (None, x1, e1)                        # peak in the first bin -> flat line
+    up = x <= x1
+    xu, yu, wu = x[up], y[up], w[up]
+    for i in range(xu.size - 1):
+        t = np.clip((xu - xu[i]) / (x1 - xu[i]), 0.0, 1.0)
+        a = 1.0 - t
+        den = float(np.sum(wu * a * a))
+        if den <= 0:
+            continue
+        e0 = float(np.sum(wu * a * (yu - e1 * t)) / den)
+        r = e0 * a + e1 * t - yu
+        sse = float(np.sum(wu * r * r))
+        if best[0] is None or sse < best[0]:
+            best = (sse, float(xu[i]), e0)
+    _, x0, e0 = best
+    r = ramp(x, {"x0": x0, "x1": x1, "err0": e0, "err1": e1}) - y
+    return {"x0": x0, "x1": x1, "err0": e0, "err1": e1,
+            "rmse": float(np.sqrt(np.sum(w * r * r) / w.sum()))}
 
 
 def error_models(results, exps, channels, cfg):
@@ -499,7 +534,8 @@ def error_models(results, exps, channels, cfg):
                 a = acc[ch][ffilter]
                 auto = fit_ramp(xc, stat_values(a, fstat, 1), a["n"], fcfg)
                 if auto:
-                    auto.update(filter=ffilter, stat=fstat)
+                    auto.update(filter=ffilter, stat=fstat,
+                                plateau=str(fcfg.get("plateau", "fit")).lower())
             out[(exp["label"], ch)] = {"manual": man, "auto": auto}
     return out
 
@@ -568,7 +604,8 @@ def plot(results, exps, channels, cfg, filters, ncyc, models):
                 (line,) = ax.plot(xx, ramp(xx, a), color="k", lw=1.6,
                                   ls="-" if not mods["manual"] else (0, (5, 2)))
                 handles.setdefault(f"piecewise-linear fit to {a['stat']} "
-                                   f"({filters[a['filter']].get('label', a['filter'])})", line)
+                                   f"({filters[a['filter']].get('label', a['filter'])})"
+                                   + (", flat at peak" if a.get("plateau") == "peak" else ""), line)
                 if em.get("show_fit_values", True):
                     ax.text(0.03, 0.97, f"fit: x0={a['x0']:.1f} x1={a['x1']:.1f}\n"
                             f"err0={a['err0']:.2f} err1={a['err1']:.2f}",
@@ -614,7 +651,8 @@ def fit_summary(models, exps, channels):
             continue
         a0 = fits[0][1]
         lines.append(f"# {exp['label']}: piecewise-linear fit to O-B {a0['stat']} "
-                     f"({a0['filter']})")
+                     f"({a0['filter']})"
+                     + (", plateau = peak value" if a0.get("plateau") == "peak" else ""))
         for ch, a in fits:
             lines.append(f"#   {ch:>3d}: {{x0: {a['x0']:.2f}, x1: {a['x1']:.2f}, "
                          f"err0: {a['err0']:.2f}, err1: {a['err1']:.2f}}}"
