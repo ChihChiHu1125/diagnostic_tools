@@ -456,6 +456,12 @@ def fit_ramp(xc, y, n, fcfg):
       plateau: fit (default) -> err1 and x1 fitted as above (err1 ~ mean of the tail)
                peak          -> x1, err1 = position and value of the highest bin;
                                 only x0, err0 are fitted, to the bins up to x1
+               envelope      -> upper envelope: the line lies on or above every bin
+                                (y <= ramp + envelope_tol), and within that the
+                                weighted squared error is smallest, so the plateau
+                                touches the top of the curve and the slope follows
+                                the rising part
+      envelope_tol: allowed excess of a bin over the line (default 0, same unit as y)
     Returns {x0, x1, err0, err1, rmse} or None."""
     ok = np.isfinite(y) & (n >= max(int(fcfg.get("min_count", 100)), 1))
     if fcfg.get("x_max") is not None:
@@ -465,10 +471,13 @@ def fit_ramp(xc, y, n, fcfg):
     x, y, n = xc[ok], y[ok], n[ok]
     w = {"count": n, "equal": np.ones_like(n)}.get(fcfg.get("weight", "sqrt"), np.sqrt(n))
     plateau = str(fcfg.get("plateau", "fit")).lower()
-    if plateau not in ("fit", "peak"):
-        raise ValueError(f"error_model.fit.plateau must be fit or peak, got {plateau!r}")
+    if plateau not in ("fit", "peak", "envelope"):
+        raise ValueError("error_model.fit.plateau must be fit, peak or envelope, "
+                         f"got {plateau!r}")
     if plateau == "peak":
         return _fit_ramp_peak(x, y, w)
+    if plateau == "envelope":
+        return _fit_ramp_envelope(x, y, w, float(fcfg.get("envelope_tol", 0.0)))
     best = None
     for i in range(x.size - 1):
         for j in range(i + 1, x.size):
@@ -510,6 +519,45 @@ def _fit_ramp_peak(x, y, w):
     r = ramp(x, {"x0": x0, "x1": x1, "err0": e0, "err1": e1}) - y
     return {"x0": x0, "x1": x1, "err0": e0, "err1": e1,
             "rmse": float(np.sqrt(np.sum(w * r * r) / w.sum()))}
+
+
+def _fit_ramp_envelope(x, y, w, tol=0.0):
+    """ramp with every bin on or below it (y_i <= ramp(x_i) + tol) and the smallest
+    weighted squared error. For a pair (x0, x1) and a value of err1 the constraints
+    give a lower bound on err0, so err0 = max(least-squares err0, bound); err1 is
+    scanned on a grid (refined around the best value) and the best pair wins."""
+    lo = y - tol
+    span = max(float(y.max() - y.min()), 1e-6)
+
+    def scan(i, j, E):
+        t = np.clip((x - x[i]) / (x[j] - x[i]), 0.0, 1.0)
+        a = 1.0 - t
+        E = E[:, None]
+        tail = a <= 0                                   # bins on the plateau
+        feas = np.all((E >= lo) | ~tail, axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            bnd = np.where(tail, -np.inf, (lo - E * t) / np.where(tail, 1.0, a))
+        L = bnd.max(axis=1)
+        den = np.sum(w * a * a)
+        e0 = (np.sum(w * a * (y - E * t), axis=1) / den) if den > 0 else L
+        e0 = np.maximum(e0, L)
+        r = e0[:, None] * a + E * t - y
+        sse = np.where(feas, np.sum(w * r * r, axis=1), np.inf)
+        k = int(np.argmin(sse))
+        return float(sse[k]), float(E[k, 0]), float(e0[k])
+
+    grid = np.linspace(lo.max(), lo.max() + 0.5 * span, 121)
+    step = grid[1] - grid[0]
+    best = None
+    for i in range(x.size - 1):
+        for j in range(i + 1, x.size):
+            sse, e1, e0 = scan(i, j, grid)
+            if best is None or sse < best[0]:
+                best = (sse, i, j, e1, e0)
+    _, i, j, e1, e0 = best
+    sse, e1, e0 = scan(i, j, np.linspace(max(e1 - step, lo.min()), e1 + step, 201))
+    return {"x0": float(x[i]), "x1": float(x[j]), "err0": e0, "err1": e1,
+            "rmse": float(np.sqrt(sse / w.sum()))}
 
 
 def error_models(results, exps, channels, cfg):
@@ -605,7 +653,7 @@ def plot(results, exps, channels, cfg, filters, ncyc, models):
                                   ls="-" if not mods["manual"] else (0, (5, 2)))
                 handles.setdefault(f"piecewise-linear fit to {a['stat']} "
                                    f"({filters[a['filter']].get('label', a['filter'])})"
-                                   + (", flat at peak" if a.get("plateau") == "peak" else ""), line)
+                                   + {"peak": ", flat at peak", "envelope": ", upper envelope"}.get(a.get("plateau"), ""), line)
                 if em.get("show_fit_values", True):
                     ax.text(0.03, 0.97, f"fit: x0={a['x0']:.1f} x1={a['x1']:.1f}\n"
                             f"err0={a['err0']:.2f} err1={a['err1']:.2f}",
@@ -652,7 +700,8 @@ def fit_summary(models, exps, channels):
         a0 = fits[0][1]
         lines.append(f"# {exp['label']}: piecewise-linear fit to O-B {a0['stat']} "
                      f"({a0['filter']})"
-                     + (", plateau = peak value" if a0.get("plateau") == "peak" else ""))
+                     + {"peak": ", plateau = peak value",
+                        "envelope": ", upper envelope"}.get(a0.get("plateau"), ""))
         for ch, a in fits:
             lines.append(f"#   {ch:>3d}: {{x0: {a['x0']:.2f}, x1: {a['x1']:.2f}, "
                          f"err0: {a['err0']:.2f}, err1: {a['err1']:.2f}}}"

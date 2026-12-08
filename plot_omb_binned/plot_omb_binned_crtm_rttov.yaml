@@ -133,6 +133,10 @@ plot:
       plateau: fit             # fit  -> flat part err1 fitted (~ mean of the tail)
                                # peak -> rise to the highest bin, flat from there on
                                #         (x1, err1 = position, value of the maximum)
+                               # envelope -> line on or above every bin (curve under the
+                               #         line, plateau touches its top), slope by least
+                               #         squares within that
+      # envelope_tol: 0.0      # envelope: allowed excess of a bin over the line
     channels:                  # manual values (mode: manual | both)
       8:  {x0: 0.5, x1: 17.0, err0: 3.00, err1: 13.4}
       9:  {x0: 0.5, x1: 22.5, err0: 3.50, err1: 16.8}
