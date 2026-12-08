@@ -56,7 +56,9 @@ clear_sky_group: ClearSkyHofX
 #   Written in the titles; file names get -O14 / -H16 / -S26 (-S26-fixedBclr)
 ca:
   method: H16
-  s26_bclr: clear_sky_hofx
+  s26_bclr: clear_sky_hofx   # only for method S26 (O14 always ClearSkyHofX, H16 always fixed):
+                             #   clear_sky_hofx -> Bclr = clear-sky BT from the obsout (clear_sky_group)
+                             #   fixed          -> Bclr = fixed_bclr[channel]
   fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}   # default = SymmCldImpact btlim
 
 # ---------------------------------------------------------------------------
