@@ -29,14 +29,46 @@ groups:
   bias: ObsBias
   err:  EffectiveError
 
-# list of predictors, or "all" for every *Predictor group in the obsout files
-# predictor list 0: [constant, lapseRate, lapseRate_order_2, reciprocalCosineZenithAngle, sineOfLatitude,
-#                    symmetricCloudImpactIR, symmetricCloudImpactIR_order_2, symmetricCloudImpactIR_order_3]
+# Predictors: full obsout variable names (a group, e.g. constantPredictor, or a path such as
+# MetaData/sensorZenithAngle), or "all" for every *Predictor group in the obsout files.
+#   - constantPredictor                          coefficient name in satbias = name without
+#                                                "Predictor" (here: constant)
+#   - {var: MetaData/sensorZenithAngle, name: sensorZenithAngle}   set the coefficient name
+# (a name without "Predictor" that is not in the file falls back to <name>Predictor)
+# predictor list 0: [constantPredictor, lapseRatePredictor, lapseRate_order_2Predictor,
+#                    reciprocalCosineZenithAnglePredictor, sineOfLatitudePredictor,
+#                    symmetricCloudImpactIRPredictor, symmetricCloudImpactIR_order_2Predictor,
+#                    symmetricCloudImpactIR_order_3Predictor]
 predictors:
-  - constant
-  - symmetricCloudImpactIR
-  - symmetricCloudImpactIR_order_2
-  - symmetricCloudImpactIR_order_3
+  - constantPredictor
+  - symmetricCloudImpactIRPredictor
+  - symmetricCloudImpactIR_order_2Predictor
+  - symmetricCloudImpactIR_order_3Predictor
+
+# Observation error for R = diag(err^2)
+#   source: file -> obsout error group (groups.err, e.g. EffectiveError)
+#           ramp -> piecewise-linear in the cloud effect CA, parameters per channel below
+#                   (err0 for CA <= x0, err1 for CA >= x1, linear in between; same as
+#                    plot_omb_binned / UFO ObsErrorModelRamp). Channels without
+#                    parameters are not used.
+#   ca.method (B = hofx - bias, O and Bclr all without bias correction):
+#     O14 -> [max(Bclr - B, 0) + max(Bclr - O, 0)]/2, Bclr = clear_sky_group
+#     H16 -> same mean form, Bclr = fixed_bclr[channel]
+#     S26 -> max(max(Bclr - B, 0), max(Bclr - O, 0)), Bclr from s26_bclr: clear_sky_hofx | fixed
+obs_error:
+  source: file
+  ca:
+    method: O14
+    s26_bclr: clear_sky_hofx   # only for method S26 (O14 always ClearSkyHofX, H16 always fixed):
+                               #   clear_sky_hofx -> Bclr = clear-sky BT from the obsout (clear_sky_group)
+                               #   fixed          -> Bclr = fixed_bclr[channel]
+    clear_sky_group: ClearSkyHofX
+    fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}
+  ramp:
+    8:  {x0: 0.5, x1: 17.0, err0: 3.00, err1: 13.4}
+    9:  {x0: 0.5, x1: 22.5, err0: 3.50, err1: 16.8}
+    10: {x0: 0.5, x1: 27.5, err0: 3.10, err1: 20.0}
+    13: {x0: 0.5, x1: 36.0, err0: 2.56, err1: 40.5}
 
 # initial satbias (beta0 and its error variance); null = start from zero beta with prior_variance
 satbias_input: null
