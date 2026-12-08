@@ -24,6 +24,12 @@ Black line (plot.error_model): piecewise-linear error model (Okamoto 2017 Eq. 4,
 ObsErrorModelRamp) from the 4 values in the yaml (mode: manual), fitted to the
 binned O-B SD of each panel (mode: auto, see fit_ramp), or both.
 
+Fast re-plotting (input.from_table: true): instead of the obsout files, read the .txt
+table of an earlier run (default: the table this yaml writes) and rebuild the per-bin
+statistics from it; plot settings, curves and the error model / fit can be changed
+freely, x.range / x.bin_width / filters must stay as in that run. The table is not
+rewritten; new fitted values go to <...>_fit.txt.
+
 Extending:
   * a new x variable / filter variable -> add a function with @register_var
   * a new sample filter type           -> add a function with @register_filter
@@ -619,13 +625,14 @@ def fit_summary(models, exps, channels):
     return "\n".join(lines)
 
 
-def write_table(path, results, exps, channels, cfg, filters, models):
+def write_table(path, results, exps, channels, cfg, filters, models, ncyc):
     stat_names = list(STATS)
     xvar = cfg["x"]["var"]
     with open(path, "w") as f:
         f.write(f"# O-B statistics binned by {xvar}; {bias_text(cfg)[0]}\n")
         if "clr" in needed_inputs(cfg):
             f.write(f"# {clr_text(cfg, channels)[0]}\n")
+        f.write(f"# cycles used: {ncyc}\n")
         fs = fit_summary(models, exps, channels)
         if fs:
             f.write(fs + "\n")
@@ -645,7 +652,76 @@ def write_table(path, results, exps, channels, cfg, filters, models):
                             continue
                         f.write(f"{exp['label']:<16s}{ch:>4d} {fn:<12s}{e[j]:>8.2f}"
                                 f"{e[j + 1]:>8.2f}{int(a['n'][j]):>12d}"
-                                + "".join(f"{vals[s][j]:>10.4f}" for s in stat_names) + "\n")
+                                + "".join(f" {vals[s][j]:>9.6g}" for s in stat_names) + "\n")
+
+
+def read_table(path, cfg, exps, channels, filters):
+    """Rebuild the per-bin accumulators (n, sum, sum of squares) from a table written by
+    write_table, instead of reading the obsout files. Bins are matched to the edges of
+    the current x settings (x.range / x.bin_width must be the same as in the run that
+    wrote the table). Returns ({label: (acc, edges)}, number of cycles or None)."""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"input table {path} not found (run once with "
+                                f"input.from_table: false to create it)")
+    header, stat_names, rows, ncyc = [], None, [], None
+    with open(path) as f:
+        for line in f:
+            if line.startswith("#"):
+                header.append(line[1:].strip())
+                if line.startswith("# cycles used:"):
+                    ncyc = int(line.split(":", 1)[1])
+            elif line.startswith("experiment"):
+                stat_names = line.split()[6:]          # after experiment ch filter x_lo x_hi N
+            elif line.strip():
+                rows.append(line.split())
+    if stat_names is None:
+        raise ValueError(f"{path}: no column header line (experiment ch filter ...)")
+    if "mean" not in stat_names or not ({"std", "rms"} & set(stat_names)):
+        raise ValueError(f"{path}: needs mean and std or rms columns, has {stat_names}")
+
+    # the table must describe the same quantity as the current yaml
+    xvar = cfg["x"]["var"]
+    want = [f"O-B statistics binned by {xvar}; {bias_text(cfg)[0]}"]
+    if "clr" in needed_inputs(cfg):
+        want.append(clr_text(cfg, channels)[0])
+    for w in want:
+        if w not in header:
+            print(f"WARNING: {path} header has no line '{w}': the table may come from "
+                  f"other settings (x.var, bias_correction, ca) than this yaml")
+
+    edges = {ch: x_edges(cfg, ch) for ch in channels}
+    labels = [e["label"] for e in exps]
+    acc = {lab: {ch: {fn: new_acc(edges[ch].size - 1) for fn in filters} for ch in channels}
+           for lab in labels}
+    ns = len(stat_names)
+    seen = set()
+    for t in rows:
+        label = " ".join(t[:-(5 + ns)])
+        ch, fn = int(t[-(5 + ns)]), t[-(4 + ns)]
+        x_lo, n = float(t[-(3 + ns)]), float(t[-(1 + ns)])
+        st = dict(zip(stat_names, (float(v) for v in t[-ns:])))
+        seen.add((label, ch, fn))
+        if label not in acc or ch not in edges or fn not in filters:
+            continue
+        e = edges[ch]
+        j = int(round((x_lo - e[0]) / (e[1] - e[0])))
+        if not (0 <= j < e.size - 1 and abs(e[j] - x_lo) < 1e-3):
+            raise ValueError(f"{path}: bin x_lo={x_lo} of {label} ch{ch} does not match the "
+                             f"current x.range / x.bin_width; use the settings of the run "
+                             f"that wrote the table")
+        m = st["mean"]
+        ss = n * st["rms"] ** 2 if "rms" in st else n * (st["std"] ** 2 + m * m)
+        a = acc[label][ch][fn]
+        a["n"][j], a["s"][j], a["ss"][j] = n, n * m, ss
+    for lab in labels:                          # everything asked for must be in the table
+        for ch in channels:
+            for fn in filters:
+                if (lab, ch, fn) not in seen:
+                    have = sorted({(l, c) for l, c, _ in seen})
+                    raise KeyError(f"{path}: no rows for experiment '{lab}', ch{ch}, "
+                                   f"filter '{fn}' (table has experiment/channel {have})")
+    print(f"read {len(rows)} bins from {path}")
+    return {lab: (acc[lab], edges) for lab in labels}, ncyc
 
 
 def main():
@@ -676,17 +752,26 @@ def main():
     if ctxt:
         print(ctxt)
 
-    results, ncyc = {}, 0
-    for exp in exps:
-        acc, edges, nused = collect(cfg, exp, cycles, channels, filters, need)
-        results[exp["label"]] = (acc, edges)
-        ncyc = max(ncyc, nused)
-
     ocfg = cfg.get("output", {}) or {}
     odir = ocfg.get("dir", "./figs")
     os.makedirs(odir, exist_ok=True)
     base = os.path.join(odir, f"{ocfg.get('prefix', 'ahi')}_OmB-vs-{cfg['x']['var']}{ctag}_{btag}_"
                               f"{cycles[0]}-{cycles[-1]}_{cfg.get('lead', 0)}hr")
+
+    icfg = cfg.get("input", {}) or {}
+    from_table = bool(icfg.get("from_table", False))
+    if from_table:
+        # fast path: the binned numbers of an earlier run, no obsout files are read
+        table = icfg.get("table") or f"{base}.txt"
+        results, ncyc = read_table(table, cfg, exps, channels, filters)
+        ncyc = "?" if ncyc is None else ncyc
+    else:
+        results, ncyc = {}, 0
+        for exp in exps:
+            acc, edges, nused = collect(cfg, exp, cycles, channels, filters, need)
+            results[exp["label"]] = (acc, edges)
+            ncyc = max(ncyc, nused)
+
     models = error_models(results, exps, channels, cfg)
     fs = fit_summary(models, exps, channels)
     if fs:
@@ -696,8 +781,14 @@ def main():
     fig.savefig(out, dpi=int(ocfg.get("dpi", 150)))
     plt.close(fig)
     print(f"saved {out}")
-    if ocfg.get("table", True):
-        write_table(f"{base}.txt", results, exps, channels, cfg, filters, models)
+    if from_table:
+        # keep the input table untouched; new fitted values go to a separate file
+        if fs:
+            with open(f"{base}_fit.txt", "w") as f:
+                f.write(f"# error-model fit from {table}\n{fs}\n")
+            print(f"saved {base}_fit.txt")
+    elif ocfg.get("table", True):
+        write_table(f"{base}.txt", results, exps, channels, cfg, filters, models, ncyc)
         print(f"saved {base}.txt")
 
 

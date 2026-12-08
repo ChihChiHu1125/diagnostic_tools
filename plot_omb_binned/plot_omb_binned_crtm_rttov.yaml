@@ -26,6 +26,15 @@ cycles:
 
 skip_missing: true
 
+# Fast re-plotting: read the binned .txt table of an earlier run instead of the obsout
+# files (no data reading). Plot settings, curves and error_model (incl. a new fit) can
+# be changed; x.range, x.bin_width and the filters must match the run that wrote it.
+# The table is not rewritten; new fitted values go to <...>_fit.txt.
+input:
+  from_table: false
+  # table: ./figs/xxx_OmB-vs-CA-H16_BC_2024091613-2024091712_0hr.txt   # default: the table
+  #                                                                    # this yaml writes
+
 channels: [8, 9, 10, 13]   # columns of the figure
 
 # ---------------------------------------------------------------------------
