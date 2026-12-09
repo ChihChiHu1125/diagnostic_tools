@@ -39,7 +39,7 @@ channels: [8, 9, 10, 13]   # columns of the figure
 # Bias correction of the model BT (written in the title and as BC / noBC in the
 # file names). Variables about clouds (CA, Bclr - O, Bclr - B) never use it.
 # ---------------------------------------------------------------------------
-bias_correction: true
+bias_correction: false
 bias:
   group: ObsBias
   hofx_includes_bias: true   # true: hofx = H(x) + ObsBias (JEDI default)
