@@ -185,13 +185,19 @@ plot:
     # figsize: [14.8, 7.5]     # default: 3.6 per channel x 3.0 per experiment
     # npz: ./figs/xxx.npz      # from_table: density counts to read (default: the one
     #                          # this yaml writes)
-  # Normalized O-B histogram, O-B / EffectiveError (moved here from plot_omb_dist).
+  # Normalized O-B histogram, O-B / sigma (moved here from plot_omb_dist).
   # One panel per channel, experiments overlaid; mean/std/rms use all samples of the
   # filter (also outside hist_range). Counts also saved as <...>.npz for from_table.
-  # Output: <prefix>_NormOmB_<BC|noBC>_<cycles>_<lead>hr.<format>
+  # Output: <prefix>_NormOmB-<err>_<BC|noBC>_<cycles>_<lead>hr.<format>
   normalized_omb:
     enabled: true
     filter: QC                 # one of `filters` above
+    error: file                # sigma: file   -> EffectiveError of the obsout file
+                               #        manual -> ramp(x.var) with error_model.channels
+                               #        auto   -> ramp(x.var) fitted as error_model.fit,
+                               #                  per experiment/channel (reads the files twice)
+                               # x.var / CA = the same as all other figures (ca.method)
+                               # file name: NormOmB-EffErr | -ramp-<x> | -rampfit-<x>
     hist_range: [-6.0, 6.0]    # range used to build the bins
     xlim: [-4.0, 4.0]          # x-axis range shown (default = hist_range)
     bin_width: 0.1

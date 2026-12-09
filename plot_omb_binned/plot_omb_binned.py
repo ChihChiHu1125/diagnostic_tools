@@ -27,10 +27,14 @@ Density plot (plot.density.enabled), after Okamoto (2017, Figs 3-4):
                                            counts go to <...>.npz for re-plotting
 
 Normalized O-B histogram (plot.normalized_omb.enabled), moved from plot_omb_dist:
-  <prefix>_NormOmB_<BC|noBC>_<cycles>_<lead>hr.<fmt>   PDF of O-B / EffectiveError for
-                                           the samples of one filter, one panel per
-                                           channel, experiments overlaid, N(0,1) for
-                                           reference; counts go to <...>.npz
+  <prefix>_NormOmB-<err>_<BC|noBC>_<cycles>_<lead>hr.<fmt>   PDF of O-B / sigma for the
+                                           samples of one filter, one panel per channel,
+                                           experiments overlaid, N(0,1) for reference;
+                                           sigma (normalized_omb.error): EffectiveError
+                                           of the file (-EffErr), or the ramp error model
+                                           in x.var: yaml values (-ramp-<x>) or fitted
+                                           (-rampfit-<x>, second pass over the files);
+                                           counts go to <...>.npz
 
 Black line (plot.error_model): piecewise-linear error model (Okamoto 2017 Eq. 4, UFO
 ObsErrorModelRamp) from the 4 values in the yaml (mode: manual), fitted to the
@@ -52,6 +56,7 @@ Extending:
 Usage:
   python plot_omb_binned.py plot_omb_binned.yaml
 """
+import copy
 import os
 import sys
 from datetime import datetime, timedelta
@@ -475,11 +480,22 @@ def accumulate_density(dacc, dens, ch, x, omb, mask):
 def new_nacc(nspec):
     """normalized O-B histogram: counts inside hist_range, below / above it, totals"""
     return {"cnt": np.zeros(nspec["edges"].size - 1), "under": 0.0, "over": 0.0,
-            "n": 0.0, "s": 0.0, "ss": 0.0}
+            "n": 0.0, "s": 0.0, "ss": 0.0, "ramp": np.full(4, np.nan)}
+
+
+def nomb_sigma(nspec, d, x, ch):
+    """sigma for O-B / sigma: EffectiveError (error: file) or ramp(x) with the
+    parameters in nspec["params"][ch] (error: manual, or auto after the fit)"""
+    if nspec["error"] == "file":
+        return d["err"]
+    spec = (nspec.get("params") or {}).get(ch)
+    if not spec:
+        return np.full(x.shape, np.nan)
+    return ramp(x, spec)
 
 
 def accumulate_nomb(nacc, nspec, omb, err, mask):
-    """O-B / EffectiveError of the masked points with a valid error > 0"""
+    """O-B / sigma of the masked points with a valid sigma > 0"""
     m = mask & _ok(err) & (err > 0.0)
     z = omb[m] / err[m]
     e = nspec["edges"]
@@ -499,7 +515,13 @@ def collect(cfg, exp, cycles, channels, filters, need, dens=None, nspec=None):
     edges = {ch: x_edges(cfg, ch) for ch in channels}
     acc = {ch: {fn: new_acc(edges[ch].size - 1) for fn in filters} for ch in channels}
     dacc = {ch: new_dacc(dens, ch) for ch in channels} if dens else None
-    nacc = {ch: new_nacc(nspec) for ch in channels} if nspec else None
+    do_n = bool(nspec) and (nspec["error"] == "file" or nspec.get("params") is not None)
+    nacc = {ch: new_nacc(nspec) for ch in channels} if do_n else None
+    if do_n and nspec["error"] != "file":
+        for ch in channels:
+            spec = nspec["params"].get(ch)
+            if spec:
+                nacc[ch]["ramp"] = np.array([float(spec[k]) for k in RAMP_KEYS])
     used, missing = [], []
     for cyc in cycles:
         path = cfg["path_template"].format(root=cfg.get("root", ""), experiment=exp["name"],
@@ -521,7 +543,7 @@ def collect(cfg, exp, cycles, channels, filters, need, dens=None, nspec=None):
                 if dacc is not None and fn == dens["filter"]:
                     accumulate_density(dacc[ch], dens, ch, x, omb, m)
                 if nacc is not None and fn == nspec["filter"]:
-                    accumulate_nomb(nacc[ch], nspec, omb, d["err"], m)
+                    accumulate_nomb(nacc[ch], nspec, omb, nomb_sigma(nspec, d, x, ch), m)
         used.append(cyc)
     print(f"[{exp['label']}] cycles used: {len(used)}, missing: {len(missing)}")
     if missing:
@@ -1287,8 +1309,11 @@ def plot_density(dres, exps, channels, cfg, dens, filters, ncyc, results=None):
 # ---------------------------------------------------------------------------
 # Normalized O-B histogram (moved from plot_omb_dist)
 # ---------------------------------------------------------------------------
-def nomb_settings(cfg, filters):
-    """plot.normalized_omb -> {cfg, filter, edges, lo, hi, bw} or None if disabled"""
+def nomb_settings(cfg, filters, channels, ctag=""):
+    """plot.normalized_omb -> {cfg, filter, edges, lo, hi, bw, error, params, tag, text}
+    or None if disabled. error: file (EffectiveError) | manual (ramp in x.var with
+    plot.error_model.channels) | auto (ramp fitted like error_model.fit, per experiment
+    and channel; params filled in after the first pass)"""
     ncfg = (cfg.get("plot", {}) or {}).get("normalized_omb") or {}
     if not ncfg.get("enabled", False):
         return None
@@ -1297,8 +1322,39 @@ def nomb_settings(cfg, filters):
         raise KeyError(f"plot.normalized_omb.filter '{fn}' not defined under filters")
     lo, hi = [float(v) for v in ncfg.get("hist_range", [-6.0, 6.0])]
     bw = float(ncfg.get("bin_width", 0.1))
+    err = str(ncfg.get("error", "file")).lower()
+    if err not in ("file", "manual", "auto"):
+        raise ValueError(f"plot.normalized_omb.error must be file, manual or auto, not {err!r}")
+    xvar = cfg["x"]["var"]
+    params = None
+    if err == "manual":
+        em = (cfg.get("plot", {}) or {}).get("error_model") or {}
+        params = {ch: per_channel(em.get("channels"), ch) for ch in channels}
+        miss = [ch for ch, v in params.items() if not v]
+        if miss:
+            raise KeyError(f"plot.normalized_omb.error: manual needs plot.error_model.channels "
+                           f"for channel(s) {miss}")
+    tag = {"file": "-EffErr", "manual": f"-ramp-{xvar}{ctag}",
+           "auto": f"-rampfit-{xvar}{ctag}"}[err]
+    text = {"file": "σ = EffectiveError",
+            "manual": f"σ = ramp({xvar}), error_model.channels",
+            "auto": f"σ = ramp({xvar}) fitted to O−B "
+                    f"{((cfg.get('plot', {}) or {}).get('error_model') or {}).get('fit', {}).get('stat', 'std')}"
+                    " per experiment and channel"}[err]
     return {"cfg": ncfg, "filter": fn, "lo": lo, "hi": hi, "bw": bw,
-            "edges": np.arange(lo, hi + 0.5 * bw, bw)}
+            "edges": np.arange(lo, hi + 0.5 * bw, bw), "error": err, "params": params,
+            "tag": tag, "text": text}
+
+
+def auto_ramp_params(results, exps, channels, cfg):
+    """{label: {ch: fitted ramp or None}} with the error_model.fit settings, whatever
+    error_model.mode is"""
+    c = copy.deepcopy(cfg)
+    em = c.setdefault("plot", {}).setdefault("error_model", {}) or {}
+    em.update(enabled=True, mode="auto")
+    c["plot"]["error_model"] = em
+    models = error_models(results, exps, channels, c)
+    return {e["label"]: {ch: models[(e["label"], ch)]["auto"] for ch in channels} for e in exps}
 
 
 def plot_nomb(nres, exps, channels, cfg, nspec, filters, ncyc):
@@ -1344,6 +1400,10 @@ def plot_nomb(nres, exps, channels, cfg, nspec, filters, ncyc):
                 ms = float(a["ss"]) / n
                 lines.append(f"{exp['label']}: N={int(n):,}  mean={m:.3f}  "
                              f"std={np.sqrt(max(ms - m * m, 0.0)):.3f}  rms={np.sqrt(ms):.3f}")
+                rp = np.asarray(a.get("ramp", np.full(4, np.nan)), float)
+                if nspec["error"] != "file" and np.isfinite(rp).all():
+                    lines.append(f"   σ: x0={rp[0]:.1f} x1={rp[1]:.1f} "
+                                 f"err0={rp[2]:.2f} err1={rp[3]:.2f}")
             else:
                 lines.append(f"{exp['label']}: N=0")
         if ncfg.get("gaussian", True) and density:
@@ -1355,7 +1415,7 @@ def plot_nomb(nres, exps, channels, cfg, nspec, filters, ncyc):
         if log_y:
             ax.set_yscale("log")
         ax.set_title(f"Channel {ch}")
-        ax.set_xlabel("OmB / EffectiveError")
+        ax.set_xlabel("O−B / σ")
         ax.set_ylabel("PDF" if density else "Count")
         sx, sha = {"lower left": (0.02, "left"), "lower center": (0.5, "center"),
                    "lower right": (0.98, "right")}[stats_loc]
@@ -1370,7 +1430,7 @@ def plot_nomb(nres, exps, channels, cfg, nspec, filters, ncyc):
     flabel = filters[nspec["filter"]].get("label", nspec["filter"])
     sub = (f"histogram range [{lo:g}, {hi:g}]"
            + (", outside values clipped into edge bins" if clip else ", outside values dropped"))
-    fig.suptitle(f"AHI Himawari-9 Normalized OmB  ({flabel}, {ncyc} cycles, "
+    fig.suptitle(f"AHI Himawari-9 Normalized OmB, {nspec['text']}  ({flabel}, {ncyc} cycles, "
                  f"lead {cfg.get('lead', 0)}h)\n{bias_text(cfg)[0]};  {sub}", fontsize=11)
     fig.tight_layout()
     return fig
@@ -1413,8 +1473,8 @@ def main():
     dens = density_settings(cfg, filters, channels)
     dbase = os.path.join(odir, f"{prefix}_{cfg['x']['var']}{ctag}-OmB_{stamp}")
     dres = None
-    nspec = nomb_settings(cfg, filters)
-    nbase = os.path.join(odir, f"{prefix}_NormOmB_{stamp}")
+    nspec = nomb_settings(cfg, filters, channels, ctag if "clr" in need else "")
+    nbase = os.path.join(odir, f"{prefix}_NormOmB{nspec['tag'] if nspec else ''}_{stamp}")
     nres = None
 
     icfg = cfg.get("input", {}) or {}
@@ -1443,6 +1503,9 @@ def main():
                 if str(z["filter"]) != nspec["filter"]:
                     raise ValueError(f"{npz}: written for filter '{z['filter']}', not "
                                      f"'{nspec['filter']}'")
+                if "error" in z and str(z["error"]) != nspec["error"]:
+                    raise ValueError(f"{npz}: written for normalized_omb.error "
+                                     f"'{z['error']}', not '{nspec['error']}'")
                 print(f"read normalized O-B counts from {npz}")
             else:
                 print(f"WARNING: no {npz}: normalized O-B plot skipped (run once from the "
@@ -1457,15 +1520,28 @@ def main():
             results[exp["label"]] = (acc, edges)
             if dens:
                 dres[exp["label"]] = dacc
-            if nspec:
+            if nspec and nacc is not None:
                 nres[exp["label"]] = nacc
             ncyc = max(ncyc, nused)
+        if nspec and nspec["error"] == "auto":
+            # sigma = ramp fitted to the binned statistics just collected -> second pass
+            fits = auto_ramp_params(results, exps, channels, cfg)
+            print("normalized O-B: second pass over the files with the fitted ramp")
+            for exp in exps:
+                ns = dict(nspec, params=fits[exp["label"]])
+                bad = [ch for ch, v in ns["params"].items() if not v]
+                if bad:
+                    print(f"WARNING: [{exp['label']}] no fitted ramp for ch{bad}: "
+                          "normalized O-B left empty there")
+                nres[exp["label"]] = collect(cfg, exp, cycles, channels, filters, need,
+                                             None, ns)[4]
         if dens and ocfg.get("table", True):
             save_density(f"{dbase}.npz", dres, dens, exps, channels)
             print(f"saved {dbase}.npz")
         if nspec and ocfg.get("table", True):
             save_counts(f"{nbase}.npz", nres, exps, channels,
-                        {"edges": nspec["edges"], "filter": np.array(nspec["filter"])})
+                        {"edges": nspec["edges"], "filter": np.array(nspec["filter"]),
+                         "error": np.array(nspec["error"])})
             print(f"saved {nbase}.npz")
 
     models = error_models(results, exps, channels, cfg)
