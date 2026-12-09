@@ -149,6 +149,50 @@ plot:
       10: {x0: 0.5, x1: 19.0, err0: 3.10, err1: 22.5}
       13: {x0: 0.5, x1: 38.0, err0: 2.56, err1: 39.0}
   # figsize: [16.2, 8.4]   # default: 3.9 per channel x 3.4 per experiment
+  # Density plot of x (x.var, default CA) and O-B after Okamoto (2017, QJRMS 143:1517,
+  # Fig. 4; Fig. 3 = before QC: filter: all, bust_lines: true). Moved here from
+  # plot_omb_dist (plot.cloud_impact). Rows = experiments, columns = channels.
+  #   colour = log10(number per bin); counts also saved as <...>.npz so that
+  #   input.from_table can re-plot it without reading the obsout files
+  # Output: <prefix>_<x.var><ca tag>-OmB_<BC|noBC>_<cycles>_<lead>hr.<format>
+  density:
+    enabled: true
+    filter: QC                 # one of `filters` above (Okamoto Fig. 4: QC; Fig. 3: all)
+    bin_width: 1.0             # K, on both axes
+    x_range: [0, 70]           # K, x axis
+    omb_range: [-50, 50]       # K, y axis
+    bust_lines: false          # true -> long dashed |O-B| = bust_factor * x for x > bust_ca_min
+    bust_factor: 1.8
+    bust_ca_min: 3.0
+    normalize: false           # true -> fraction of points in the panel
+    cmap: okamoto              # okamoto (discrete jet-like) or any matplotlib name
+    level_step: 0.25           # colour step in log10 units (4 colours per decade)
+    show_stats: true           # N, O-B mean/SD, x mean in the lower-right corner
+    # vmin: 1                  # optional colour-scale limits (rounded out to whole decades)
+    # vmax: 1.0e4
+    # figsize: [14.8, 7.5]     # default: 3.6 per channel x 3.0 per experiment
+    # npz: ./figs/xxx.npz      # from_table: density counts to read (default: the one
+    #                          # this yaml writes)
+  # Normalized O-B histogram, O-B / EffectiveError (moved here from plot_omb_dist).
+  # One panel per channel, experiments overlaid; mean/std/rms use all samples of the
+  # filter (also outside hist_range). Counts also saved as <...>.npz for from_table.
+  # Output: <prefix>_NormOmB_<BC|noBC>_<cycles>_<lead>hr.<format>
+  normalized_omb:
+    enabled: true
+    filter: QC                 # one of `filters` above
+    hist_range: [-6.0, 6.0]    # range used to build the bins
+    xlim: [-4.0, 4.0]          # x-axis range shown (default = hist_range)
+    bin_width: 0.1
+    clip_to_edges: true        # true -> values outside hist_range piled into the edge bins
+                               # false -> left out of the histogram
+    gaussian: true             # overlay N(0,1) reference
+    style: line                # line -> curve through bin centers; hist -> bar histogram
+    density: true              # true -> PDF; false -> counts
+    log_y: true
+    stats_loc: lower center    # stats box: lower left | lower center | lower right
+    ncols: 2                   # panels per row
+    figsize: [11, 8]
+    # npz: ./figs/xxx.npz      # from_table: counts to read (default: the one this yaml writes)
 
 # ---------------------------------------------------------------------------
 # Output: <prefix>_OmB-vs-<x.var>_<BC|noBC>_<cycles>_<lead>hr.<format> (+ .txt table)

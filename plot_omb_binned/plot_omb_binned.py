@@ -20,13 +20,25 @@ Output (<tag> = BC|noBC_<first cycle>-<last cycle>_<lead>hr):
   <prefix>_OmB-vs-<xvar>_<tag>.txt     the binned numbers behind the figure (and the
                                        fitted error model, if any)
 
+Density plot (plot.density.enabled), after Okamoto (2017, Figs 3-4):
+  <prefix>_<xvar><ca tag>-OmB_<tag>.<fmt>   x variable (x.var, default CA) vs O-B for
+                                           the samples of one filter (plot.density.filter),
+                                           coloured by log10(number per bin); its 2-D
+                                           counts go to <...>.npz for re-plotting
+
+Normalized O-B histogram (plot.normalized_omb.enabled), moved from plot_omb_dist:
+  <prefix>_NormOmB_<BC|noBC>_<cycles>_<lead>hr.<fmt>   PDF of O-B / EffectiveError for
+                                           the samples of one filter, one panel per
+                                           channel, experiments overlaid, N(0,1) for
+                                           reference; counts go to <...>.npz
+
 Black line (plot.error_model): piecewise-linear error model (Okamoto 2017 Eq. 4, UFO
 ObsErrorModelRamp) from the 4 values in the yaml (mode: manual), fitted to the
 binned O-B SD of each panel (mode: auto, see fit_ramp), or both.
 
 Fast re-plotting (input.from_table: true): instead of the obsout files, read the .txt
 table of an earlier run (default: the table this yaml writes) and rebuild the per-bin
-statistics from it; plot settings, curves and the error model / fit can be changed
+statistics from it (the density and normalized O-B plots from their .npz, if any); plot settings, curves and the error model / fit can be changed
 freely, x.range / x.bin_width / filters must stay as in that run. The table is not
 rewritten; new fitted values go to <...>_fit.txt.
 
@@ -49,6 +61,7 @@ import h5py
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.colors import BoundaryNorm, LinearSegmentedColormap
 
 GROUP_VAR = "brightnessTemperature"
 FILL_THRESH = 1.0e30   # float fill is -3.368795e+38
@@ -395,12 +408,50 @@ def accumulate(acc, xbin, omb, mask):
     acc["ss"] += np.bincount(k, weights=y * y, minlength=nb)
 
 
-def collect(cfg, exp, cycles, channels, filters, need):
-    """{ch: {filter: acc}} for one experiment over all cycles"""
+def new_dacc(dens):
+    """2-D counts of (x, O-B) plus totals for the panel statistics"""
+    return {"H": np.zeros((dens["xe"].size - 1, dens["ye"].size - 1)),
+            "n": 0.0, "s": 0.0, "ss": 0.0, "sx": 0.0, "nmiss": 0.0}
+
+
+def accumulate_density(dacc, dens, x, omb, mask):
+    fin = mask & np.isfinite(x)
+    dacc["H"] += np.histogram2d(x[fin], omb[fin], bins=[dens["xe"], dens["ye"]])[0]
+    dacc["n"] += fin.sum()
+    dacc["s"] += omb[fin].sum()
+    dacc["ss"] += (omb[fin] ** 2).sum()
+    dacc["sx"] += x[fin].sum()
+    dacc["nmiss"] += (mask & ~np.isfinite(x)).sum()     # e.g. no Bclr
+
+
+def new_nacc(nspec):
+    """normalized O-B histogram: counts inside hist_range, below / above it, totals"""
+    return {"cnt": np.zeros(nspec["edges"].size - 1), "under": 0.0, "over": 0.0,
+            "n": 0.0, "s": 0.0, "ss": 0.0}
+
+
+def accumulate_nomb(nacc, nspec, omb, err, mask):
+    """O-B / EffectiveError of the masked points with a valid error > 0"""
+    m = mask & _ok(err) & (err > 0.0)
+    z = omb[m] / err[m]
+    e = nspec["edges"]
+    nacc["cnt"] += np.histogram(z, bins=e)[0]
+    nacc["under"] += (z < e[0]).sum()
+    nacc["over"] += (z > e[-1]).sum()
+    nacc["n"] += z.size
+    nacc["s"] += z.sum()
+    nacc["ss"] += (z * z).sum()
+
+
+def collect(cfg, exp, cycles, channels, filters, need, dens=None, nspec=None):
+    """{ch: {filter: acc}} for one experiment over all cycles (+ {ch: dacc} for the
+    density plot if dens, {ch: nacc} for the normalized O-B histogram if nspec)"""
     templates = dict(cfg.get("templates", {}) or {})
     xvar = cfg["x"]["var"]
     edges = {ch: x_edges(cfg, ch) for ch in channels}
     acc = {ch: {fn: new_acc(edges[ch].size - 1) for fn in filters} for ch in channels}
+    dacc = {ch: new_dacc(dens) for ch in channels} if dens else None
+    nacc = {ch: new_nacc(nspec) for ch in channels} if nspec else None
     used, missing = [], []
     for cyc in cycles:
         path = cfg["path_template"].format(root=cfg.get("root", ""), experiment=exp["name"],
@@ -417,12 +468,17 @@ def collect(cfg, exp, cycles, channels, filters, need):
             xbin = np.clip(np.searchsorted(e, x, side="right") - 1, 0, e.size - 2)
             omb = d["obs"] - d["hofx"]
             for fn, fspec in filters.items():
-                accumulate(acc[ch][fn], xbin, omb, inside & filter_mask(d, fspec.get("conditions")))
+                m = filter_mask(d, fspec.get("conditions"))
+                accumulate(acc[ch][fn], xbin, omb, inside & m)
+                if dacc is not None and fn == dens["filter"]:
+                    accumulate_density(dacc[ch], dens, x, omb, m)
+                if nacc is not None and fn == nspec["filter"]:
+                    accumulate_nomb(nacc[ch], nspec, omb, d["err"], m)
         used.append(cyc)
     print(f"[{exp['label']}] cycles used: {len(used)}, missing: {len(missing)}")
     if missing:
         print(f"[{exp['label']}]   missing: {' '.join(missing)}")
-    return acc, edges, len(used)
+    return acc, edges, len(used), dacc, nacc
 
 
 def stat_values(acc, name, min_count):
@@ -894,6 +950,296 @@ def read_table(path, cfg, exps, channels, filters):
     return {lab: (acc[lab], edges) for lab in labels}, ncyc
 
 
+# ---------------------------------------------------------------------------
+# Density plot of x (default CA) and O-B (Okamoto 2017, Figs 3-4)
+# ---------------------------------------------------------------------------
+# dark navy -> blue -> light blue -> cyan -> green -> yellow -> orange -> red -> dark red
+OKAMOTO_COLORS = [
+    "#1b1d5e", "#262f86", "#2e45a8", "#3560c4", "#3d7ad6", "#4b94df",
+    "#5aaee0", "#6cc5d4", "#86d2a6", "#a8d86c", "#cbdc3c", "#ecd82a",
+    "#f6ad25", "#f07b20", "#e2441c", "#b51d1d", "#7a1010",
+]
+
+
+def density_cmap(name):
+    if name in (None, "okamoto"):
+        return LinearSegmentedColormap.from_list("okamoto", OKAMOTO_COLORS)
+    return plt.get_cmap(name)
+
+
+def density_norm(dcfg, vmax, vmin_pos, normalize, cmap, step):
+    """Discrete log10 colour levels, whole decades at both ends (0..4 in Okamoto).
+    vmax / vmin_pos: largest / smallest non-empty bin over all panels."""
+    vmin = dcfg.get("vmin", vmin_pos if normalize else 1.0)
+    vmax = dcfg.get("vmax", vmax)
+    if not np.isfinite(vmin) or vmax <= 0:
+        vmin, vmax = 1.0, 10.0
+    llo, lhi = np.floor(np.log10(vmin)), np.ceil(np.log10(vmax))
+    if lhi <= llo:
+        lhi = llo + 1.0
+    levels = np.arange(llo, lhi + 0.5 * step, step)
+    return llo, lhi, BoundaryNorm(levels, ncolors=cmap.N, clip=True)
+
+
+def density_settings(cfg, filters):
+    """plot.density -> {cfg, filter, xe, ye, bw} or None if disabled"""
+    dcfg = (cfg.get("plot", {}) or {}).get("density") or {}
+    if not dcfg.get("enabled", False):
+        return None
+    fn = dcfg.get("filter", list(filters)[-1])
+    if fn not in filters:
+        raise KeyError(f"plot.density.filter '{fn}' not defined under filters")
+    bw = float(dcfg.get("bin_width", 1.0))
+    xlo, xhi = [float(v) for v in dcfg.get("x_range", [0.0, 70.0])]
+    ylo, yhi = [float(v) for v in dcfg.get("omb_range", [-50.0, 50.0])]
+    return {"cfg": dcfg, "filter": fn, "bw": bw,
+            "xe": np.arange(xlo, xhi + 0.5 * bw, bw), "ye": np.arange(ylo, yhi + 0.5 * bw, bw)}
+
+
+def save_counts(path, res, exps, channels, meta):
+    """{label: {ch: {key: array}}} + meta arrays -> .npz"""
+    arrays = dict(meta, labels=np.array([e["label"] for e in exps]),
+                  channels=np.array(channels))
+    for ie, exp in enumerate(exps):
+        for ch in channels:
+            for k, v in res[exp["label"]][ch].items():
+                arrays[f"e{ie}_ch{ch}_{k}"] = np.asarray(v)
+    np.savez_compressed(path, **arrays)
+
+
+def load_counts(path, exps, channels, keys):
+    z = np.load(path)
+    labels = [str(v) for v in z["labels"]]
+    out = {}
+    for exp in exps:
+        if exp["label"] not in labels:
+            raise KeyError(f"{path}: no experiment '{exp['label']}' (has {labels})")
+        ie = labels.index(exp["label"])
+        out[exp["label"]] = {}
+        for ch in channels:
+            if f"e{ie}_ch{ch}_{keys[0]}" not in z:
+                raise KeyError(f"{path}: no channel {ch}")
+            out[exp["label"]][ch] = {k: z[f"e{ie}_ch{ch}_{k}"] for k in keys}
+    return z, out
+
+
+def save_density(path, dres, dens, exps, channels):
+    arrays = {"xe": dens["xe"], "ye": dens["ye"], "filter": np.array(dens["filter"]),
+              "labels": np.array([e["label"] for e in exps]), "channels": np.array(channels)}
+    for ie, exp in enumerate(exps):
+        for ch in channels:
+            for k, v in dres[exp["label"]][ch].items():
+                arrays[f"e{ie}_ch{ch}_{k}"] = np.asarray(v)
+    np.savez_compressed(path, **arrays)
+
+
+def load_density(path, dens, exps, channels):
+    """dres from a .npz of an earlier run; bins and filter must match the yaml"""
+    z = np.load(path)
+    if (z["xe"].shape != dens["xe"].shape or not np.allclose(z["xe"], dens["xe"])
+            or z["ye"].shape != dens["ye"].shape or not np.allclose(z["ye"], dens["ye"])):
+        raise ValueError(f"{path}: density bins differ from plot.density x_range / omb_range "
+                         "/ bin_width; use the settings of the run that wrote it")
+    if str(z["filter"]) != dens["filter"]:
+        raise ValueError(f"{path}: written for filter '{z['filter']}', not "
+                         f"'{dens['filter']}' (plot.density.filter)")
+    labels = [str(v) for v in z["labels"]]
+    out = {}
+    for exp in exps:
+        if exp["label"] not in labels:
+            raise KeyError(f"{path}: no experiment '{exp['label']}' (has {labels})")
+        ie = labels.index(exp["label"])
+        out[exp["label"]] = {}
+        for ch in channels:
+            if f"e{ie}_ch{ch}_H" not in z:
+                raise KeyError(f"{path}: no channel {ch}")
+            out[exp["label"]][ch] = {k: z[f"e{ie}_ch{ch}_{k}"] for k in new_dacc(dens)}
+    return out
+
+
+def plot_density(dres, exps, channels, cfg, dens, filters, ncyc):
+    """Density plot of x (x.var, default CA) and O-B after Okamoto (2017, QJRMS
+    143:1517, Figs 3-4); colour = log10(number per bin). CA (ca.method) is computed
+    without bias correction; O-B follows `bias_correction`. Rows = experiments,
+    columns = channels; samples = filter plot.density.filter."""
+    dcfg = dens["cfg"]
+    xvar = cfg["x"]["var"]
+    xname = cfg["x"].get("label", VARS[xvar][1]).replace(" (K)", "")
+    xe, ye, bw = dens["xe"], dens["ye"], dens["bw"]
+    xlo, xhi, ylo, yhi = xe[0], xe[-1], ye[0], ye[-1]
+    normalize = bool(dcfg.get("normalize", False))
+    cmap = density_cmap(dcfg.get("cmap", "okamoto"))
+    step = float(dcfg.get("level_step", 0.25))
+    bust = bool(dcfg.get("bust_lines", False))
+    bfac = float(dcfg.get("bust_factor", 1.8))
+    bca = float(dcfg.get("bust_ca_min", 3.0))
+    show_stats = bool(dcfg.get("show_stats", True))
+    nrows, ncols = len(exps), len(channels)
+    figsize = dcfg.get("figsize", [3.6 * ncols + 0.4, 3.0 * nrows + 1.5])
+
+    panels, vmax, vmin_pos = {}, 0.0, np.inf
+    for exp in exps:
+        for ch in channels:
+            a = dres[exp["label"]][ch]
+            H = np.array(a["H"], dtype=float)
+            if normalize and a["n"] > 0:
+                H = H / float(a["n"])
+            H[H == 0] = np.nan
+            if np.isfinite(H).any():
+                vmax = max(vmax, np.nanmax(H))
+                vmin_pos = min(vmin_pos, np.nanmin(H))
+            panels[(exp["label"], ch)] = H
+    llo, lhi, norm = density_norm(dcfg, vmax, vmin_pos, normalize, cmap, step)
+
+    fig, axes = plt.subplots(nrows, ncols, figsize=figsize, squeeze=False,
+                             constrained_layout=True)
+    mesh = None
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    for ie, exp in enumerate(exps):
+        for ic, ch in enumerate(channels):
+            ax = axes[ie][ic]
+            a = dres[exp["label"]][ch]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                logH = np.log10(panels[(exp["label"], ch)])
+            mesh = ax.pcolormesh(xe, ye, logH.T, cmap=cmap, norm=norm, rasterized=True)
+            ax.axhline(0.0, ls=(0, (4, 3)), color="0.35", lw=0.7, zorder=3)
+            if bust:                               # |O-B| = bfac * x for x > bca
+                xx = np.array([bca, xhi])
+                for sgn in (1, -1):
+                    ax.plot(xx, sgn * bfac * xx, ls=(0, (8, 4)), color="0.2", lw=0.9,
+                            zorder=3)
+            ax.set_xlim(xlo, xhi)
+            ax.set_ylim(ylo, yhi)
+            if show_stats:
+                n = float(a["n"])
+                if n > 0:
+                    m = float(a["s"]) / n
+                    sd = np.sqrt(max(float(a["ss"]) / n - m * m, 0.0))
+                    txt = (f"N={int(n):,}\nO-B mean={m:.2f}\nO-B SD={sd:.2f}\n"
+                           f"{xvar} mean={float(a['sx']) / n:.2f}")
+                else:
+                    txt = "N=0"
+                if float(a["nmiss"]):
+                    txt += f"\n(no {xvar}: {int(a['nmiss']):,})"
+                ax.text(0.97, 0.03, txt, transform=ax.transAxes, va="bottom", ha="right",
+                        fontsize=7, zorder=4,
+                        bbox=dict(boxstyle="round", fc="white", ec="0.7", alpha=0.8))
+            k = ie * ncols + ic
+            ax.set_title(f"({letters[k % 26]})  {exp['label']}  Band{ch}",
+                         loc="left", fontsize=10)
+            ax.set_xlabel(f"{xname} (K)" if ie == nrows - 1 else "")
+            ax.set_ylabel("O−B (K)" if ic == 0 else "")
+            ax.tick_params(direction="out")
+
+    flabel = filters[dens["filter"]].get("label", dens["filter"])
+    ctxt = clr_text(cfg, channels)[0] if "clr" in VARS[xvar][2] else ""
+    extra = (f";  long dashed: |O−B| = {bfac:g} {xvar} for {xvar} > {bca:g} K" if bust else "")
+    fig.suptitle(f"AHI Himawari-9 {xname} vs O−B  ({flabel}, {ncyc} cycles, "
+                 f"lead {cfg.get('lead', 0)}h)\n"
+                 f"O−B: {bias_text(cfg)[0]}"
+                 + (f";  {ctxt}, without bias correction" if ctxt else "")
+                 + f"\ncolour: log10 number in {bw:g} K bins{extra}", fontsize=10.5)
+    cb = fig.colorbar(mesh, ax=axes, orientation="horizontal",
+                      shrink=min(0.6, 0.25 * ncols + 0.1), aspect=35, pad=0.02,
+                      ticks=np.arange(llo, lhi + 0.5, 1.0))
+    cb.set_label("log10(fraction of points per bin)" if normalize
+                 else "log10(number per bin)")
+    cb.ax.xaxis.set_major_formatter(plt.FormatStrFormatter("%g"))
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Normalized O-B histogram (moved from plot_omb_dist)
+# ---------------------------------------------------------------------------
+def nomb_settings(cfg, filters):
+    """plot.normalized_omb -> {cfg, filter, edges, lo, hi, bw} or None if disabled"""
+    ncfg = (cfg.get("plot", {}) or {}).get("normalized_omb") or {}
+    if not ncfg.get("enabled", False):
+        return None
+    fn = ncfg.get("filter", list(filters)[-1])
+    if fn not in filters:
+        raise KeyError(f"plot.normalized_omb.filter '{fn}' not defined under filters")
+    lo, hi = [float(v) for v in ncfg.get("hist_range", [-6.0, 6.0])]
+    bw = float(ncfg.get("bin_width", 0.1))
+    return {"cfg": ncfg, "filter": fn, "lo": lo, "hi": hi, "bw": bw,
+            "edges": np.arange(lo, hi + 0.5 * bw, bw)}
+
+
+def plot_nomb(nres, exps, channels, cfg, nspec, filters, ncyc):
+    """PDF (or counts) of O-B / EffectiveError, one panel per channel, experiments
+    overlaid; stats (mean / std / rms) over all samples of the filter, also outside
+    hist_range. clip_to_edges: values outside hist_range piled into the edge bins."""
+    ncfg = nspec["cfg"]
+    lo, hi, bw, bins = nspec["lo"], nspec["hi"], nspec["bw"], nspec["edges"]
+    xlo, xhi = ncfg.get("xlim", [lo, hi])
+    clip = bool(ncfg.get("clip_to_edges", True))
+    density = bool(ncfg.get("density", True))
+    log_y = bool(ncfg.get("log_y", True))
+    stats_loc = ncfg.get("stats_loc", "lower center")
+    style = ncfg.get("style", "line")   # line | hist
+    ncols = int(ncfg.get("ncols", 2))
+    nrows = int(np.ceil(len(channels) / ncols))
+    figsize = ncfg.get("figsize", [5.5 * ncols, 4.0 * nrows])
+
+    fig, axes = plt.subplots(nrows, ncols, figsize=figsize, squeeze=False)
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    for ip, ch in enumerate(channels):
+        ax = axes[ip // ncols][ip % ncols]
+        lines = []
+        for ie, exp in enumerate(exps):
+            a = nres[exp["label"]][ch]
+            c = colors[ie % len(colors)]
+            cnt = np.array(a["cnt"], dtype=float)
+            if clip:
+                cnt[0] += float(a["under"])
+                cnt[-1] += float(a["over"])
+            n = float(a["n"])
+            if cnt.sum() > 0:
+                y = cnt / (cnt.sum() * np.diff(bins)) if density else cnt
+                if style == "line":
+                    ax.plot(0.5 * (bins[:-1] + bins[1:]), y, color=c, lw=1.5,
+                            label=exp["label"])
+                else:
+                    ax.stairs(y, bins, fill=len(exps) == 1, color=c,
+                              alpha=1.0 if len(exps) > 1 else 0.6, lw=1.5,
+                              label=exp["label"])
+            if n > 0:
+                m = float(a["s"]) / n
+                ms = float(a["ss"]) / n
+                lines.append(f"{exp['label']}: N={int(n):,}  mean={m:.3f}  "
+                             f"std={np.sqrt(max(ms - m * m, 0.0)):.3f}  rms={np.sqrt(ms):.3f}")
+            else:
+                lines.append(f"{exp['label']}: N=0")
+        if ncfg.get("gaussian", True) and density:
+            xg = np.linspace(min(lo, xlo), max(hi, xhi), 400)
+            ax.plot(xg, np.exp(-0.5 * xg ** 2) / np.sqrt(2 * np.pi), "k--", lw=1.0,
+                    label="N(0,1)")
+        ax.axvline(0.0, color="gray", lw=0.8)
+        ax.set_xlim(xlo, xhi)
+        if log_y:
+            ax.set_yscale("log")
+        ax.set_title(f"Channel {ch}")
+        ax.set_xlabel("OmB / EffectiveError")
+        ax.set_ylabel("PDF" if density else "Count")
+        sx, sha = {"lower left": (0.02, "left"), "lower center": (0.5, "center"),
+                   "lower right": (0.98, "right")}[stats_loc]
+        ax.text(sx, 0.03, "\n".join(lines), transform=ax.transAxes, va="bottom", ha=sha,
+                fontsize=7.5, zorder=5,
+                bbox=dict(boxstyle="round", fc="white", ec="0.7", alpha=0.85))
+        ax.legend(loc="upper right", fontsize=8)
+        ax.grid(alpha=0.3)
+    for ip in range(len(channels), nrows * ncols):
+        axes[ip // ncols][ip % ncols].set_visible(False)
+
+    flabel = filters[nspec["filter"]].get("label", nspec["filter"])
+    sub = (f"histogram range [{lo:g}, {hi:g}]"
+           + (", outside values clipped into edge bins" if clip else ", outside values dropped"))
+    fig.suptitle(f"AHI Himawari-9 Normalized OmB  ({flabel}, {ncyc} cycles, "
+                 f"lead {cfg.get('lead', 0)}h)\n{bias_text(cfg)[0]};  {sub}", fontsize=11)
+    fig.tight_layout()
+    return fig
+
+
 def main():
     if len(sys.argv) != 2:
         print(__doc__)
@@ -925,8 +1271,15 @@ def main():
     ocfg = cfg.get("output", {}) or {}
     odir = ocfg.get("dir", "./figs")
     os.makedirs(odir, exist_ok=True)
-    base = os.path.join(odir, f"{ocfg.get('prefix', 'ahi')}_OmB-vs-{cfg['x']['var']}{ctag}_{btag}_"
-                              f"{cycles[0]}-{cycles[-1]}_{cfg.get('lead', 0)}hr")
+    stamp = f"{btag}_{cycles[0]}-{cycles[-1]}_{cfg.get('lead', 0)}hr"
+    prefix = ocfg.get("prefix", "ahi")
+    base = os.path.join(odir, f"{prefix}_OmB-vs-{cfg['x']['var']}{ctag}_{stamp}")
+    dens = density_settings(cfg, filters)
+    dbase = os.path.join(odir, f"{prefix}_{cfg['x']['var']}{ctag}-OmB_{stamp}")
+    dres = None
+    nspec = nomb_settings(cfg, filters)
+    nbase = os.path.join(odir, f"{prefix}_NormOmB_{stamp}")
+    nres = None
 
     icfg = cfg.get("input", {}) or {}
     from_table = bool(icfg.get("from_table", False))
@@ -935,12 +1288,49 @@ def main():
         table = icfg.get("table") or f"{base}.txt"
         results, ncyc = read_table(table, cfg, exps, channels, filters)
         ncyc = "?" if ncyc is None else ncyc
+        if dens:
+            npz = (dens["cfg"].get("npz") or f"{dbase}.npz")
+            if os.path.isfile(npz):
+                dres = load_density(npz, dens, exps, channels)
+                print(f"read density counts from {npz}")
+            else:
+                print(f"WARNING: no {npz}: density plot skipped (run once from the obsout "
+                      "files with plot.density.enabled: true)")
+        if nspec:
+            npz = nspec["cfg"].get("npz") or f"{nbase}.npz"
+            if os.path.isfile(npz):
+                z, nres = load_counts(npz, exps, channels, list(new_nacc(nspec)))
+                if (z["edges"].shape != nspec["edges"].shape
+                        or not np.allclose(z["edges"], nspec["edges"])):
+                    raise ValueError(f"{npz}: bins differ from plot.normalized_omb hist_range "
+                                     "/ bin_width; use the settings of the run that wrote it")
+                if str(z["filter"]) != nspec["filter"]:
+                    raise ValueError(f"{npz}: written for filter '{z['filter']}', not "
+                                     f"'{nspec['filter']}'")
+                print(f"read normalized O-B counts from {npz}")
+            else:
+                print(f"WARNING: no {npz}: normalized O-B plot skipped (run once from the "
+                      "obsout files with plot.normalized_omb.enabled: true)")
     else:
         results, ncyc = {}, 0
+        dres = {} if dens else None
+        nres = {} if nspec else None
         for exp in exps:
-            acc, edges, nused = collect(cfg, exp, cycles, channels, filters, need)
+            acc, edges, nused, dacc, nacc = collect(cfg, exp, cycles, channels, filters,
+                                                    need, dens, nspec)
             results[exp["label"]] = (acc, edges)
+            if dens:
+                dres[exp["label"]] = dacc
+            if nspec:
+                nres[exp["label"]] = nacc
             ncyc = max(ncyc, nused)
+        if dens and ocfg.get("table", True):
+            save_density(f"{dbase}.npz", dres, dens, exps, channels)
+            print(f"saved {dbase}.npz")
+        if nspec and ocfg.get("table", True):
+            save_counts(f"{nbase}.npz", nres, exps, channels,
+                        {"edges": nspec["edges"], "filter": np.array(nspec["filter"])})
+            print(f"saved {nbase}.npz")
 
     models = error_models(results, exps, channels, cfg)
     fs = fit_summary(models, exps, channels)
@@ -951,6 +1341,18 @@ def main():
     fig.savefig(out, dpi=int(ocfg.get("dpi", 150)))
     plt.close(fig)
     print(f"saved {out}")
+    if dres is not None:
+        fig = plot_density(dres, exps, channels, cfg, dens, filters, ncyc)
+        out = f"{dbase}.{ocfg.get('format', 'png')}"
+        fig.savefig(out, dpi=int(ocfg.get("dpi", 150)))
+        plt.close(fig)
+        print(f"saved {out}")
+    if nres is not None:
+        fig = plot_nomb(nres, exps, channels, cfg, nspec, filters, ncyc)
+        out = f"{nbase}.{ocfg.get('format', 'png')}"
+        fig.savefig(out, dpi=int(ocfg.get("dpi", 150)))
+        plt.close(fig)
+        print(f"saved {out}")
     if from_table:
         # keep the input table untouched; new fitted values go to a separate file
         if fs:
