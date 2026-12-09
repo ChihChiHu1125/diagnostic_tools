@@ -46,6 +46,7 @@ Extending:
   * a new x variable / filter variable -> add a function with @register_var
   * a new sample filter type           -> add a function with @register_filter
   * a new statistic                    -> add a function with @register_stat
+  * a new bias source (bias.source)    -> add a function with @register_bias_source
   The yaml refers to them by the registered name.
 
 Usage:
@@ -228,17 +229,54 @@ def normalize_experiments(cfg):
     return out
 
 
+# ---- bias correction --------------------------------------------------------
+# Model BT without bias correction (raw) always removes the bias already in the file:
+#   raw = hofx - <bias.group>  if bias.hofx_includes_bias, else hofx.
+# The bias-corrected model BT adds the bias of bias.source to raw:
+#   file -> the file's <bias.group> (as applied in the run that wrote the obsout)
+# New sources (e.g. a bias recomputed from the *Predictor groups of the file with
+# coefficients from offline_bias_estimate) -> add a function with @register_bias_source.
+BIAS_SOURCES = {}   # name -> (func(f, path, cfg) -> (nlocs, nchans) bias or None, text)
+
+
+def register_bias_source(name, text):
+    def deco(fn):
+        BIAS_SOURCES[name] = (fn, text)
+        return fn
+    return deco
+
+
+def _read_group(f, group):
+    key = f"{group}/{GROUP_VAR}"
+    return np.asarray(f[key][:], dtype=np.float64) if key in f else None
+
+
+@register_bias_source("file", "obsout {group}")
+def _bias_file(f, path, cfg):
+    """the bias stored in the obsout file (bias.group, default ObsBias)"""
+    return _read_group(f, bias_settings(cfg)[1])
+
+
 def bias_settings(cfg):
+    """(bias_correction, file bias group, hofx_includes_bias, bias source)"""
     b = cfg.get("bias", {}) or {}
+    source = str(b.get("source", "file"))
+    if source not in BIAS_SOURCES:
+        raise ValueError(f"bias.source must be one of {list(BIAS_SOURCES)}, not {source!r}")
     return (bool(cfg.get("bias_correction", True)), b.get("group", "ObsBias"),
-            bool(b.get("hofx_includes_bias", True)))
+            bool(b.get("hofx_includes_bias", True)), source)
 
 
 def bias_text(cfg):
-    bc, group, incl = bias_settings(cfg)
-    if bc:
+    """(title text, file-name tag): BC (file bias), BC-<source> (other source) or noBC"""
+    bc, group, incl, source = bias_settings(cfg)
+    if not bc:
+        return f"model BT NOT bias-corrected ({'hofx − ' + group if incl else 'hofx'})", "noBC"
+    if source == "file":
         return f"model BT bias-corrected ({'hofx' if incl else 'hofx + ' + group})", "BC"
-    return f"model BT NOT bias-corrected ({'hofx − ' + group if incl else 'hofx'})", "noBC"
+    raw = f"hofx − {group}" if incl else "hofx"
+    btxt = BIAS_SOURCES[source][1].format(group=group)
+    return f"model BT bias-corrected ({raw} + bias from {btxt})", f"BC-{source}"
 
 
 DEFAULT_FIXED_BCLR = {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}   # K (btlim of SymmCldImpact)
@@ -347,7 +385,7 @@ def _ok(a):
 def read_file(path, channels, cfg, need):
     """{ch: d} with d = obs, hofx, hofx_raw, err, qc[, clr] for every location with
     valid obs and model BT (missing clr -> NaN)."""
-    bc, bgroup, incl = bias_settings(cfg)
+    bc, bgroup, incl, source = bias_settings(cfg)
     with h5py.File(path, "r") as f:
         chan_list = np.asarray(f["Channel"][:]).astype(int)
         obs = np.asarray(f["ObsValue/" + GROUP_VAR][:], dtype=np.float64)
@@ -355,14 +393,20 @@ def read_file(path, channels, cfg, need):
         err = np.asarray(f["EffectiveError/" + GROUP_VAR][:], dtype=np.float64)
         qc = np.asarray(f["EffectiveQC/" + GROUP_VAR][:])
         bkey = f"{bgroup}/{GROUP_VAR}"
-        bias = np.asarray(f[bkey][:], dtype=np.float64) if bkey in f else None
+        bias = _read_group(f, bgroup)               # bias already in the file
         if bias is None:
-            if bc and not incl:
+            if bc and not incl and source == "file":
                 raise KeyError(f"bias_correction: true needs {bkey} in {path} "
                                f"(or set bias_correction: false)")
             if not getattr(read_file, "_warned", False):
                 print(f"WARNING: no {bkey} in {path}: bias taken as 0")
                 read_file._warned = True
+        # bias to apply for the bias-corrected model BT (bias.source)
+        bsrc = None
+        if bc and source != "file":
+            bsrc = BIAS_SOURCES[source][0](f, path, cfg)
+            if bsrc is None:
+                raise KeyError(f"bias.source {source}: no bias for {path}")
         clr = None
         method, fixed = clr_settings(cfg)
         if "clr" in need and method == "clear_sky_hofx":
@@ -379,8 +423,11 @@ def read_file(path, channels, cfg, need):
         i = idx[0]
         o, h = obs[:, i], hofx[:, i]
         b = np.zeros_like(h) if bias is None else np.where(_ok(bias[:, i]), bias[:, i], np.nan)
-        h_raw = h - b if incl else h
-        h_bc = h if incl else h + b
+        h_raw = h - b if incl else h                # without bias correction
+        if bsrc is None:                            # bias.source: file
+            h_bc = h if incl else h + b
+        else:
+            h_bc = h_raw + np.where(_ok(bsrc[:, i]), bsrc[:, i], np.nan)
         hm = h_bc if bc else h_raw
         v = _ok(o) & _ok(h) & np.isfinite(hm)
         d = {"obs": o[v], "hofx": hm[v], "hofx_raw": h_raw[v], "err": err[v, i],
@@ -408,15 +455,15 @@ def accumulate(acc, xbin, omb, mask):
     acc["ss"] += np.bincount(k, weights=y * y, minlength=nb)
 
 
-def new_dacc(dens):
+def new_dacc(dens, ch):
     """2-D counts of (x, O-B) plus totals for the panel statistics"""
-    return {"H": np.zeros((dens["xe"].size - 1, dens["ye"].size - 1)),
+    return {"H": np.zeros((dens["xe"][ch].size - 1, dens["ye"].size - 1)),
             "n": 0.0, "s": 0.0, "ss": 0.0, "sx": 0.0, "nmiss": 0.0}
 
 
-def accumulate_density(dacc, dens, x, omb, mask):
+def accumulate_density(dacc, dens, ch, x, omb, mask):
     fin = mask & np.isfinite(x)
-    dacc["H"] += np.histogram2d(x[fin], omb[fin], bins=[dens["xe"], dens["ye"]])[0]
+    dacc["H"] += np.histogram2d(x[fin], omb[fin], bins=[dens["xe"][ch], dens["ye"]])[0]
     dacc["n"] += fin.sum()
     dacc["s"] += omb[fin].sum()
     dacc["ss"] += (omb[fin] ** 2).sum()
@@ -450,7 +497,7 @@ def collect(cfg, exp, cycles, channels, filters, need, dens=None, nspec=None):
     xvar = cfg["x"]["var"]
     edges = {ch: x_edges(cfg, ch) for ch in channels}
     acc = {ch: {fn: new_acc(edges[ch].size - 1) for fn in filters} for ch in channels}
-    dacc = {ch: new_dacc(dens) for ch in channels} if dens else None
+    dacc = {ch: new_dacc(dens, ch) for ch in channels} if dens else None
     nacc = {ch: new_nacc(nspec) for ch in channels} if nspec else None
     used, missing = [], []
     for cyc in cycles:
@@ -471,7 +518,7 @@ def collect(cfg, exp, cycles, channels, filters, need, dens=None, nspec=None):
                 m = filter_mask(d, fspec.get("conditions"))
                 accumulate(acc[ch][fn], xbin, omb, inside & m)
                 if dacc is not None and fn == dens["filter"]:
-                    accumulate_density(dacc[ch], dens, x, omb, m)
+                    accumulate_density(dacc[ch], dens, ch, x, omb, m)
                 if nacc is not None and fn == nspec["filter"]:
                     accumulate_nomb(nacc[ch], nspec, omb, d["err"], m)
         used.append(cyc)
@@ -981,8 +1028,29 @@ def density_norm(dcfg, vmax, vmin_pos, normalize, cmap, step):
     return llo, lhi, BoundaryNorm(levels, ncolors=cmap.N, clip=True)
 
 
-def density_settings(cfg, filters):
-    """plot.density -> {cfg, filter, xe, ye, bw} or None if disabled"""
+def _smooth(H, passes):
+    """3x3 box average repeated `passes` times (empty bins count as 0)"""
+    A = np.nan_to_num(H, nan=0.0)
+    for _ in range(int(passes)):
+        P = np.pad(A, 1, mode="edge")
+        A = sum(P[i:i + A.shape[0], j:j + A.shape[1]] for i in range(3) for j in range(3)) / 9.0
+    return A
+
+
+def contour_levels(dcfg, llo, lhi):
+    """plot.density.contours: true -> every whole decade strictly between the colour-scale
+    ends; a list -> these log10 values; false / [] -> none"""
+    c = dcfg.get("contours", True)
+    if c is True:
+        return list(np.arange(llo + 1.0, lhi))
+    if not c:
+        return []
+    return [float(v) for v in c]
+
+
+def density_settings(cfg, filters, channels):
+    """plot.density -> {cfg, filter, xe: {ch: edges}, ye, bw} or None if disabled.
+    x range = x.range (one range or per channel), bin_width on both axes"""
     dcfg = (cfg.get("plot", {}) or {}).get("density") or {}
     if not dcfg.get("enabled", False):
         return None
@@ -990,10 +1058,15 @@ def density_settings(cfg, filters):
     if fn not in filters:
         raise KeyError(f"plot.density.filter '{fn}' not defined under filters")
     bw = float(dcfg.get("bin_width", 1.0))
-    xlo, xhi = [float(v) for v in dcfg.get("x_range", [0.0, 70.0])]
+    if "x_range" in dcfg:
+        print("NOTE: plot.density.x_range is no longer used; the x range is x.range")
+    xe = {}
+    for ch in channels:
+        xlo, xhi = [float(v) for v in per_channel(cfg["x"].get("range"), ch, [0.0, 60.0])]
+        xe[ch] = np.arange(xlo, xhi + 0.5 * bw, bw)
     ylo, yhi = [float(v) for v in dcfg.get("omb_range", [-50.0, 50.0])]
-    return {"cfg": dcfg, "filter": fn, "bw": bw,
-            "xe": np.arange(xlo, xhi + 0.5 * bw, bw), "ye": np.arange(ylo, yhi + 0.5 * bw, bw)}
+    return {"cfg": dcfg, "filter": fn, "bw": bw, "xe": xe,
+            "ye": np.arange(ylo, yhi + 0.5 * bw, bw)}
 
 
 def save_counts(path, res, exps, channels, meta):
@@ -1024,8 +1097,10 @@ def load_counts(path, exps, channels, keys):
 
 
 def save_density(path, dres, dens, exps, channels):
-    arrays = {"xe": dens["xe"], "ye": dens["ye"], "filter": np.array(dens["filter"]),
+    arrays = {"ye": dens["ye"], "filter": np.array(dens["filter"]),
               "labels": np.array([e["label"] for e in exps]), "channels": np.array(channels)}
+    for ch in channels:
+        arrays[f"xe_ch{ch}"] = dens["xe"][ch]
     for ie, exp in enumerate(exps):
         for ch in channels:
             for k, v in dres[exp["label"]][ch].items():
@@ -1036,9 +1111,10 @@ def save_density(path, dres, dens, exps, channels):
 def load_density(path, dens, exps, channels):
     """dres from a .npz of an earlier run; bins and filter must match the yaml"""
     z = np.load(path)
-    if (z["xe"].shape != dens["xe"].shape or not np.allclose(z["xe"], dens["xe"])
-            or z["ye"].shape != dens["ye"].shape or not np.allclose(z["ye"], dens["ye"])):
-        raise ValueError(f"{path}: density bins differ from plot.density x_range / omb_range "
+    same = lambda a, b: a.shape == b.shape and np.allclose(a, b)
+    if not same(z["ye"], dens["ye"]) or any(
+            f"xe_ch{ch}" not in z or not same(z[f"xe_ch{ch}"], dens["xe"][ch]) for ch in channels):
+        raise ValueError(f"{path}: density bins differ from x.range / plot.density omb_range "
                          "/ bin_width; use the settings of the run that wrote it")
     if str(z["filter"]) != dens["filter"]:
         raise ValueError(f"{path}: written for filter '{z['filter']}', not "
@@ -1053,7 +1129,7 @@ def load_density(path, dens, exps, channels):
         for ch in channels:
             if f"e{ie}_ch{ch}_H" not in z:
                 raise KeyError(f"{path}: no channel {ch}")
-            out[exp["label"]][ch] = {k: z[f"e{ie}_ch{ch}_{k}"] for k in new_dacc(dens)}
+            out[exp["label"]][ch] = {k: z[f"e{ie}_ch{ch}_{k}"] for k in new_dacc(dens, ch)}
     return out
 
 
@@ -1065,8 +1141,8 @@ def plot_density(dres, exps, channels, cfg, dens, filters, ncyc):
     dcfg = dens["cfg"]
     xvar = cfg["x"]["var"]
     xname = cfg["x"].get("label", VARS[xvar][1]).replace(" (K)", "")
-    xe, ye, bw = dens["xe"], dens["ye"], dens["bw"]
-    xlo, xhi, ylo, yhi = xe[0], xe[-1], ye[0], ye[-1]
+    ye, bw = dens["ye"], dens["bw"]
+    ylo, yhi = ye[0], ye[-1]
     normalize = bool(dcfg.get("normalize", False))
     cmap = density_cmap(dcfg.get("cmap", "okamoto"))
     step = float(dcfg.get("level_step", 0.25))
@@ -1090,6 +1166,10 @@ def plot_density(dres, exps, channels, cfg, dens, filters, ncyc):
                 vmin_pos = min(vmin_pos, np.nanmin(H))
             panels[(exp["label"], ch)] = H
     llo, lhi, norm = density_norm(dcfg, vmax, vmin_pos, normalize, cmap, step)
+    clev = contour_levels(dcfg, llo, lhi)
+    ccol = dcfg.get("contour_color", "k")
+    clw = float(dcfg.get("contour_linewidth", 0.7))
+    csm = int(dcfg.get("contour_smooth", 1))
 
     fig, axes = plt.subplots(nrows, ncols, figsize=figsize, squeeze=False,
                              constrained_layout=True)
@@ -1101,7 +1181,17 @@ def plot_density(dres, exps, channels, cfg, dens, filters, ncyc):
             a = dres[exp["label"]][ch]
             with np.errstate(divide="ignore", invalid="ignore"):
                 logH = np.log10(panels[(exp["label"], ch)])
+            xe = dens["xe"][ch]
+            xlo, xhi = xe[0], xe[-1]
             mesh = ax.pcolormesh(xe, ye, logH.T, cmap=cmap, norm=norm, rasterized=True)
+            if clev:                               # log10 contours, lightly smoothed
+                Hs = _smooth(panels[(exp["label"], ch)], csm)
+                with np.errstate(divide="ignore"):
+                    Ls = np.where(Hs > 0, np.log10(np.where(Hs > 0, Hs, 1.0)), llo - 1.0)
+                cs = ax.contour(0.5 * (xe[:-1] + xe[1:]), 0.5 * (ye[:-1] + ye[1:]), Ls.T,
+                                levels=clev, colors=ccol, linewidths=clw, zorder=3.5)
+                if dcfg.get("contour_labels", True) and cs.levels.size:
+                    ax.clabel(cs, fmt=lambda v: f"{v:g}", fontsize=6, inline=True)
             ax.axhline(0.0, ls=(0, (4, 3)), color="0.35", lw=0.7, zorder=3)
             if bust:                               # |O-B| = bfac * x for x > bca
                 xx = np.array([bca, xhi])
@@ -1138,7 +1228,9 @@ def plot_density(dres, exps, channels, cfg, dens, filters, ncyc):
                  f"lead {cfg.get('lead', 0)}h)\n"
                  f"O−B: {bias_text(cfg)[0]}"
                  + (f";  {ctxt}, without bias correction" if ctxt else "")
-                 + f"\ncolour: log10 number in {bw:g} K bins{extra}", fontsize=10.5)
+                 + f"\ncolour: log10 number in {bw:g} K bins{extra}"
+                 + (f";  contours: log10 = {', '.join(f'{v:g}' for v in clev)}" if clev else ""),
+                 fontsize=10.5)
     cb = fig.colorbar(mesh, ax=axes, orientation="horizontal",
                       shrink=min(0.6, 0.25 * ncols + 0.1), aspect=35, pad=0.02,
                       ticks=np.arange(llo, lhi + 0.5, 1.0))
@@ -1274,7 +1366,7 @@ def main():
     stamp = f"{btag}_{cycles[0]}-{cycles[-1]}_{cfg.get('lead', 0)}hr"
     prefix = ocfg.get("prefix", "ahi")
     base = os.path.join(odir, f"{prefix}_OmB-vs-{cfg['x']['var']}{ctag}_{stamp}")
-    dens = density_settings(cfg, filters)
+    dens = density_settings(cfg, filters, channels)
     dbase = os.path.join(odir, f"{prefix}_{cfg['x']['var']}{ctag}-OmB_{stamp}")
     dres = None
     nspec = nomb_settings(cfg, filters)

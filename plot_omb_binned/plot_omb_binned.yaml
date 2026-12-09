@@ -43,6 +43,10 @@ bias_correction: true
 bias:
   group: ObsBias
   hofx_includes_bias: true   # true: hofx = H(x) + ObsBias (JEDI default)
+  source: file               # bias added for the bias-corrected model BT:
+                             #   file -> obsout <group> (as applied in that run)
+                             # (new sources, e.g. offline coefficients x predictors:
+                             #  @register_bias_source in plot_omb_binned.py)
 clear_sky_group: ClearSkyHofX
 
 # Cloud effect CA (B, O, Bclr all WITHOUT bias correction; only BT colder than Bclr counts)
@@ -155,8 +159,7 @@ plot:
   density:
     enabled: true
     filter: QC                 # one of `filters` above (Okamoto Fig. 4: QC; Fig. 3: all)
-    bin_width: 1.0             # K, on both axes
-    x_range: [0, 70]           # K, x axis
+    bin_width: 1.0             # K, on both axes; x range = x.range above (per channel too)
     omb_range: [-50, 50]       # K, y axis
     bust_lines: false          # true -> long dashed |O-B| = bust_factor * x for x > bust_ca_min
     bust_factor: 1.8
@@ -165,6 +168,12 @@ plot:
     cmap: okamoto              # okamoto (discrete jet-like) or any matplotlib name
     level_step: 0.25           # colour step in log10 units (4 colours per decade)
     show_stats: true           # N, O-B mean/SD, x mean in the lower-right corner
+    contours: true             # log10 contour lines: true -> every whole decade,
+                               # list -> these log10 values, e.g. [1, 2, 3], false -> none
+    contour_smooth: 1          # 3x3 smoothing passes for the contours (0 = raw counts)
+    contour_labels: true
+    contour_color: k
+    contour_linewidth: 0.7
     # vmin: 1                  # optional colour-scale limits (rounded out to whole decades)
     # vmax: 1.0e4
     # figsize: [14.8, 7.5]     # default: 3.6 per channel x 3.0 per experiment
