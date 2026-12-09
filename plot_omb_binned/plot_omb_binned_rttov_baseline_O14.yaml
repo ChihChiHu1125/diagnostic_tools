@@ -140,7 +140,7 @@ plot:
                                #         line, plateau touches its top), slope by least
                                #         squares within that
       envelope_tol: 0.0        # envelope: allowed excess of a bin over the line
-      # fixed: {x0: 0.5}       # keep these parameters, fit only the others; any of
+      fixed: {x0: 0.5}         # keep these parameters, fit only the others; any of
       #                        # x0 x1 err0 err1, one value or {channel: value},
       #                        # e.g. {x0: 0.5, err0: {8: 3.0, 13: 2.56}}
     channels:                  # manual values (mode: manual | both)
