@@ -162,7 +162,8 @@ plot:
     enabled: true
     filter: QC                 # one of `filters` above (Okamoto Fig. 4: QC; Fig. 3: all)
     bin_width: 1.0             # K, on both axes; x range = x.range above (per channel too)
-    omb_range: [-50, 50]       # K, y axis
+    omb_range: x               # K, y axis: x -> [-max, +max] of x.range (per channel),
+                               # or [lo, hi], or {channel: [lo, hi]}
     bust_lines: false          # true -> long dashed |O-B| = bust_factor * x for x > bust_ca_min
     bust_factor: 1.8
     bust_ca_min: 3.0
@@ -176,6 +177,9 @@ plot:
     contour_labels: true
     contour_color: k
     contour_linewidth: 0.7
+    lines: [mean]              # conditional O-B statistics per x bin (x.bin_width, same
+                               # numbers as the line plot, same filter): mean | std | rms,
+                               # e.g. [{name: mean, color: k, label: conditional mean}]; [] -> none
     # vmin: 1                  # optional colour-scale limits (rounded out to whole decades)
     # vmax: 1.0e4
     # figsize: [14.8, 7.5]     # default: 3.6 per channel x 3.0 per experiment

@@ -62,6 +62,7 @@ import h5py
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.patheffects as pe
 from matplotlib.colors import BoundaryNorm, LinearSegmentedColormap
 
 GROUP_VAR = "brightnessTemperature"
@@ -457,13 +458,13 @@ def accumulate(acc, xbin, omb, mask):
 
 def new_dacc(dens, ch):
     """2-D counts of (x, O-B) plus totals for the panel statistics"""
-    return {"H": np.zeros((dens["xe"][ch].size - 1, dens["ye"].size - 1)),
+    return {"H": np.zeros((dens["xe"][ch].size - 1, dens["ye"][ch].size - 1)),
             "n": 0.0, "s": 0.0, "ss": 0.0, "sx": 0.0, "nmiss": 0.0}
 
 
 def accumulate_density(dacc, dens, ch, x, omb, mask):
     fin = mask & np.isfinite(x)
-    dacc["H"] += np.histogram2d(x[fin], omb[fin], bins=[dens["xe"][ch], dens["ye"]])[0]
+    dacc["H"] += np.histogram2d(x[fin], omb[fin], bins=[dens["xe"][ch], dens["ye"][ch]])[0]
     dacc["n"] += fin.sum()
     dacc["s"] += omb[fin].sum()
     dacc["ss"] += (omb[fin] ** 2).sum()
@@ -1049,8 +1050,10 @@ def contour_levels(dcfg, llo, lhi):
 
 
 def density_settings(cfg, filters, channels):
-    """plot.density -> {cfg, filter, xe: {ch: edges}, ye, bw} or None if disabled.
-    x range = x.range (one range or per channel), bin_width on both axes"""
+    """plot.density -> {cfg, filter, xe: {ch: edges}, ye: {ch: edges}, bw} or None if
+    disabled. x range = x.range (one range or per channel); y (O-B) range =
+    omb_range: [lo, hi] | {ch: [lo, hi]} | x (-> [-max|x|, +max|x|] of x.range per
+    channel); bin_width on both axes"""
     dcfg = (cfg.get("plot", {}) or {}).get("density") or {}
     if not dcfg.get("enabled", False):
         return None
@@ -1058,15 +1061,24 @@ def density_settings(cfg, filters, channels):
     if fn not in filters:
         raise KeyError(f"plot.density.filter '{fn}' not defined under filters")
     bw = float(dcfg.get("bin_width", 1.0))
+    density_lines(dcfg)                         # check plot.density.lines early
     if "x_range" in dcfg:
         print("NOTE: plot.density.x_range is no longer used; the x range is x.range")
-    xe = {}
+    xe, ye = {}, {}
+    yr = dcfg.get("omb_range", [-50.0, 50.0])
     for ch in channels:
         xlo, xhi = [float(v) for v in per_channel(cfg["x"].get("range"), ch, [0.0, 60.0])]
         xe[ch] = np.arange(xlo, xhi + 0.5 * bw, bw)
-    ylo, yhi = [float(v) for v in dcfg.get("omb_range", [-50.0, 50.0])]
-    return {"cfg": dcfg, "filter": fn, "bw": bw, "xe": xe,
-            "ye": np.arange(ylo, yhi + 0.5 * bw, bw)}
+        if isinstance(yr, str):
+            if yr.lower() != "x":
+                raise ValueError(f"plot.density.omb_range: [lo, hi], {{ch: [lo, hi]}} or x, "
+                                 f"not {yr!r}")
+            m = max(abs(xlo), abs(xhi))
+            ylo, yhi = -m, m
+        else:
+            ylo, yhi = [float(v) for v in per_channel(yr, ch, [-50.0, 50.0])]
+        ye[ch] = np.arange(ylo, yhi + 0.5 * bw, bw)
+    return {"cfg": dcfg, "filter": fn, "bw": bw, "xe": xe, "ye": ye}
 
 
 def save_counts(path, res, exps, channels, meta):
@@ -1097,10 +1109,11 @@ def load_counts(path, exps, channels, keys):
 
 
 def save_density(path, dres, dens, exps, channels):
-    arrays = {"ye": dens["ye"], "filter": np.array(dens["filter"]),
+    arrays = {"filter": np.array(dens["filter"]),
               "labels": np.array([e["label"] for e in exps]), "channels": np.array(channels)}
     for ch in channels:
         arrays[f"xe_ch{ch}"] = dens["xe"][ch]
+        arrays[f"ye_ch{ch}"] = dens["ye"][ch]
     for ie, exp in enumerate(exps):
         for ch in channels:
             for k, v in dres[exp["label"]][ch].items():
@@ -1112,8 +1125,8 @@ def load_density(path, dens, exps, channels):
     """dres from a .npz of an earlier run; bins and filter must match the yaml"""
     z = np.load(path)
     same = lambda a, b: a.shape == b.shape and np.allclose(a, b)
-    if not same(z["ye"], dens["ye"]) or any(
-            f"xe_ch{ch}" not in z or not same(z[f"xe_ch{ch}"], dens["xe"][ch]) for ch in channels):
+    if any(f"{k}_ch{ch}" not in z or not same(z[f"{k}_ch{ch}"], dens[k][ch])
+           for ch in channels for k in ("xe", "ye")):
         raise ValueError(f"{path}: density bins differ from x.range / plot.density omb_range "
                          "/ bin_width; use the settings of the run that wrote it")
     if str(z["filter"]) != dens["filter"]:
@@ -1133,7 +1146,20 @@ def load_density(path, dens, exps, channels):
     return out
 
 
-def plot_density(dres, exps, channels, cfg, dens, filters, ncyc):
+def density_lines(dcfg):
+    """plot.density.lines: statistics of O-B per x bin drawn on the density plot, e.g.
+    [mean] or [{name: mean, color: k, label: conditional mean}, {name: std, color: m}]"""
+    out = []
+    for item in dcfg.get("lines", ["mean"]) or []:
+        d = {"name": item} if isinstance(item, str) else dict(item)
+        if d["name"] not in STATS:
+            raise KeyError(f"plot.density.lines: unknown statistic '{d['name']}' "
+                           f"(known: {', '.join(STATS)})")
+        out.append(d)
+    return out
+
+
+def plot_density(dres, exps, channels, cfg, dens, filters, ncyc, results=None):
     """Density plot of x (x.var, default CA) and O-B after Okamoto (2017, QJRMS
     143:1517, Figs 3-4); colour = log10(number per bin). CA (ca.method) is computed
     without bias correction; O-B follows `bias_correction`. Rows = experiments,
@@ -1141,8 +1167,7 @@ def plot_density(dres, exps, channels, cfg, dens, filters, ncyc):
     dcfg = dens["cfg"]
     xvar = cfg["x"]["var"]
     xname = cfg["x"].get("label", VARS[xvar][1]).replace(" (K)", "")
-    ye, bw = dens["ye"], dens["bw"]
-    ylo, yhi = ye[0], ye[-1]
+    bw = dens["bw"]
     normalize = bool(dcfg.get("normalize", False))
     cmap = density_cmap(dcfg.get("cmap", "okamoto"))
     step = float(dcfg.get("level_step", 0.25))
@@ -1170,6 +1195,10 @@ def plot_density(dres, exps, channels, cfg, dens, filters, ncyc):
     ccol = dcfg.get("contour_color", "k")
     clw = float(dcfg.get("contour_linewidth", 0.7))
     csm = int(dcfg.get("contour_smooth", 1))
+    lines = density_lines(dcfg) if results is not None else []
+    min_count = int((cfg.get("plot", {}) or {}).get("min_count", 10))
+    lcolors = {"mean": "k", "std": "m", "rms": "0.3"}
+    handles = {}
 
     fig, axes = plt.subplots(nrows, ncols, figsize=figsize, squeeze=False,
                              constrained_layout=True)
@@ -1181,8 +1210,8 @@ def plot_density(dres, exps, channels, cfg, dens, filters, ncyc):
             a = dres[exp["label"]][ch]
             with np.errstate(divide="ignore", invalid="ignore"):
                 logH = np.log10(panels[(exp["label"], ch)])
-            xe = dens["xe"][ch]
-            xlo, xhi = xe[0], xe[-1]
+            xe, ye = dens["xe"][ch], dens["ye"][ch]
+            xlo, xhi, ylo, yhi = xe[0], xe[-1], ye[0], ye[-1]
             mesh = ax.pcolormesh(xe, ye, logH.T, cmap=cmap, norm=norm, rasterized=True)
             if clev:                               # log10 contours, lightly smoothed
                 Hs = _smooth(panels[(exp["label"], ch)], csm)
@@ -1198,6 +1227,18 @@ def plot_density(dres, exps, channels, cfg, dens, filters, ncyc):
                 for sgn in (1, -1):
                     ax.plot(xx, sgn * bfac * xx, ls=(0, (8, 4)), color="0.2", lw=0.9,
                             zorder=3)
+            # conditional statistics of O-B per x bin (x.bin_width, same numbers as the
+            # line plot) for the same filter
+            for ln in lines:
+                acc_f = results[exp["label"]][0][ch][dens["filter"]]
+                eb = results[exp["label"]][1][ch]
+                v = stat_values(acc_f, ln["name"], min_count)
+                (h,) = ax.plot(0.5 * (eb[:-1] + eb[1:]), v,
+                               color=ln.get("color", lcolors.get(ln["name"], "k")),
+                               lw=float(ln.get("linewidth", 1.6)), zorder=4,
+                               path_effects=[pe.Stroke(linewidth=float(ln.get("linewidth", 1.6))
+                                                       + 1.6, foreground="w"), pe.Normal()])
+                handles.setdefault(ln.get("label", f"conditional {ln['name']}"), h)
             ax.set_xlim(xlo, xhi)
             ax.set_ylim(ylo, yhi)
             if show_stats:
@@ -1221,6 +1262,9 @@ def plot_density(dres, exps, channels, cfg, dens, filters, ncyc):
             ax.set_ylabel("O−B (K)" if ic == 0 else "")
             ax.tick_params(direction="out")
 
+    if handles:
+        axes[0][0].legend(list(handles.values()), list(handles.keys()), loc="upper left",
+                          fontsize=7, framealpha=0.85)
     flabel = filters[dens["filter"]].get("label", dens["filter"])
     ctxt = clr_text(cfg, channels)[0] if "clr" in VARS[xvar][2] else ""
     extra = (f";  long dashed: |O−B| = {bfac:g} {xvar} for {xvar} > {bca:g} K" if bust else "")
@@ -1434,7 +1478,7 @@ def main():
     plt.close(fig)
     print(f"saved {out}")
     if dres is not None:
-        fig = plot_density(dres, exps, channels, cfg, dens, filters, ncyc)
+        fig = plot_density(dres, exps, channels, cfg, dens, filters, ncyc, results)
         out = f"{dbase}.{ocfg.get('format', 'png')}"
         fig.savefig(out, dpi=int(ocfg.get("dpi", 150)))
         plt.close(fig)
