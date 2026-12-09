@@ -444,7 +444,47 @@ def ramp(x, spec):
     return np.interp(x, [x0, x1], [e0, e1])
 
 
-def fit_ramp(xc, y, n, fcfg):
+RAMP_KEYS = ("x0", "x1", "err0", "err1")
+
+
+def fixed_params(fcfg, ch):
+    """fit.fixed: {x0: 0.5} or per channel {x0: {8: 0.5, 13: 1.5}} -> {key: value} for ch"""
+    fx = fcfg.get("fixed") or {}
+    bad = [k for k in fx if k not in RAMP_KEYS]
+    if bad:
+        raise ValueError(f"error_model.fit.fixed: unknown keys {bad}; use {list(RAMP_KEYS)}")
+    out = {}
+    for k, v in fx.items():
+        v = per_channel(v, ch)
+        if v is not None:
+            out[k] = float(v)
+    if "x0" in out and "x1" in out and out["x1"] <= out["x0"]:
+        raise ValueError(f"error_model.fit.fixed: x1 ({out['x1']}) must be > x0 ({out['x0']})")
+    return out
+
+
+def _ls_errs(a, t, y, w, fixed):
+    """weighted least squares of y = err0 a + err1 t for the free ones of err0, err1"""
+    if "err0" in fixed and "err1" in fixed:
+        return fixed["err0"], fixed["err1"]
+    if "err0" in fixed:
+        e0 = fixed["err0"]
+        den = np.sum(w * t * t)
+        return e0, (np.sum(w * t * (y - e0 * a)) / den if den > 0 else e0)
+    if "err1" in fixed:
+        e1 = fixed["err1"]
+        den = np.sum(w * a * a)
+        return (np.sum(w * a * (y - e1 * t)) / den if den > 0 else e1), e1
+    A = np.stack([a, t], axis=1) * np.sqrt(w)[:, None]
+    coef, *_ = np.linalg.lstsq(A, y * np.sqrt(w), rcond=None)
+    return float(coef[0]), float(coef[1])
+
+
+def _weights(x0, x1, x):
+    return np.clip((x - x0) / (x1 - x0), 0.0, 1.0)
+
+
+def fit_ramp(xc, y, n, fcfg, ch=None):
     """Rough automatic fit of the ramp to binned statistic y (e.g. O-B SD) at bin
     centres xc with counts n. For every pair x0 < x1 of bin centres the model
     y = err0 (1 - w) + err1 w,  w = clip((x - x0) / (x1 - x0), 0, 1)
@@ -462,7 +502,9 @@ def fit_ramp(xc, y, n, fcfg):
                                 touches the top of the curve and the slope follows
                                 the rising part
       envelope_tol: allowed excess of a bin over the line (default 0, same unit as y)
-    Returns {x0, x1, err0, err1, rmse} or None."""
+      fixed: {x0: 0.5, ...} keeps these parameters (any of x0 x1 err0 err1, one value
+             or a {channel: value} dict) and fits only the others
+    Returns {x0, x1, err0, err1, rmse, fixed} or None."""
     ok = np.isfinite(y) & (n >= max(int(fcfg.get("min_count", 100)), 1))
     if fcfg.get("x_max") is not None:
         ok &= xc <= float(fcfg["x_max"])
@@ -474,63 +516,88 @@ def fit_ramp(xc, y, n, fcfg):
     if plateau not in ("fit", "peak", "envelope"):
         raise ValueError("error_model.fit.plateau must be fit, peak or envelope, "
                          f"got {plateau!r}")
+    fixed = fixed_params(fcfg, ch)
     if plateau == "peak":
-        return _fit_ramp_peak(x, y, w)
-    if plateau == "envelope":
-        return _fit_ramp_envelope(x, y, w, float(fcfg.get("envelope_tol", 0.0)))
+        res = _fit_ramp_peak(x, y, w, fixed)
+    elif plateau == "envelope":
+        res = _fit_ramp_envelope(x, y, w, fixed, float(fcfg.get("envelope_tol", 0.0)))
+    else:
+        res = _fit_ramp_lsq(x, y, w, fixed)
+    if res is None:
+        print(f"WARNING: no {plateau} fit for ch{ch} with fixed {fixed}")
+        return None
+    res["fixed"] = sorted(fixed, key=RAMP_KEYS.index)
+    return res
+
+
+def _candidates(x, fixed):
+    """(x0, x1) pairs: bin centres, or the fixed value"""
+    c0 = [fixed["x0"]] if "x0" in fixed else list(x[:-1])
+    c1 = [fixed["x1"]] if "x1" in fixed else list(x[1:])
+    return [(a, b) for a in c0 for b in c1 if b > a]
+
+
+def _rmse(x, y, w, spec):
+    r = ramp(x, spec) - y
+    return float(np.sqrt(np.sum(w * r * r) / w.sum()))
+
+
+def _fit_ramp_lsq(x, y, w, fixed):
     best = None
-    for i in range(x.size - 1):
-        for j in range(i + 1, x.size):
-            t = np.clip((x - x[i]) / (x[j] - x[i]), 0.0, 1.0)
-            A = np.stack([1.0 - t, t], axis=1) * np.sqrt(w)[:, None]
-            b = y * np.sqrt(w)
-            coef, *_ = np.linalg.lstsq(A, b, rcond=None)
-            r = A @ coef - b
-            sse = float(r @ r)
-            if best is None or sse < best[0]:
-                best = (sse, x[i], x[j], coef[0], coef[1])
+    for x0, x1 in _candidates(x, fixed):
+        t = _weights(x0, x1, x)
+        e0, e1 = _ls_errs(1.0 - t, t, y, w, fixed)
+        r = e0 * (1.0 - t) + e1 * t - y
+        sse = float(np.sum(w * r * r))
+        if best is None or sse < best[0]:
+            best = (sse, x0, x1, e0, e1)
+    if best is None:
+        return None
     sse, x0, x1, e0, e1 = best
     return {"x0": float(x0), "x1": float(x1), "err0": float(e0), "err1": float(e1),
             "rmse": float(np.sqrt(sse / w.sum()))}
 
 
-def _fit_ramp_peak(x, y, w):
+def _fit_ramp_peak(x, y, w, fixed):
     """ramp that rises to the highest bin and stays flat there: x1, err1 = argmax, max
-    of y; for every x0 < x1, err0 = weighted least squares of
+    of y (unless fixed); for every x0 < x1, err0 = weighted least squares of
     y - err1 t = err0 (1 - t) over the bins x <= x1; the x0 with smallest error wins.
     rmse is over all bins used (the tail too)."""
     k = int(np.argmax(y))
-    x1, e1 = float(x[k]), float(y[k])
-    best = (None, x1, e1)                        # peak in the first bin -> flat line
+    x1 = fixed.get("x1", float(x[k]))
+    e1 = fixed.get("err1", float(y[k]))
     up = x <= x1
     xu, yu, wu = x[up], y[up], w[up]
-    for i in range(xu.size - 1):
-        t = np.clip((xu - xu[i]) / (x1 - xu[i]), 0.0, 1.0)
-        a = 1.0 - t
-        den = float(np.sum(wu * a * a))
-        if den <= 0:
+    c0 = [fixed["x0"]] if "x0" in fixed else [v for v in xu if v < x1]
+    best = None
+    for x0 in c0:
+        if x0 >= x1:
             continue
-        e0 = float(np.sum(wu * a * (yu - e1 * t)) / den)
-        r = e0 * a + e1 * t - yu
+        t = _weights(x0, x1, xu)
+        e0, _ = _ls_errs(1.0 - t, t, yu, wu, dict(fixed, err1=e1))
+        r = e0 * (1.0 - t) + e1 * t - yu
         sse = float(np.sum(wu * r * r))
-        if best[0] is None or sse < best[0]:
-            best = (sse, float(xu[i]), e0)
-    _, x0, e0 = best
-    r = ramp(x, {"x0": x0, "x1": x1, "err0": e0, "err1": e1}) - y
-    return {"x0": x0, "x1": x1, "err0": e0, "err1": e1,
-            "rmse": float(np.sqrt(np.sum(w * r * r) / w.sum()))}
+        if best is None or sse < best[0]:
+            best = (sse, float(x0), float(e0))
+    if best is None:                              # peak in the first bin -> flat line
+        x0, e0 = fixed.get("x0", x1), fixed.get("err0", e1)
+    else:
+        _, x0, e0 = best
+    spec = {"x0": x0, "x1": x1, "err0": e0, "err1": e1}
+    return dict(spec, rmse=_rmse(x, y, w, spec))
 
 
-def _fit_ramp_envelope(x, y, w, tol=0.0):
+def _fit_ramp_envelope(x, y, w, fixed, tol=0.0):
     """ramp with every bin on or below it (y_i <= ramp(x_i) + tol) and the smallest
     weighted squared error. For a pair (x0, x1) and a value of err1 the constraints
-    give a lower bound on err0, so err0 = max(least-squares err0, bound); err1 is
-    scanned on a grid (refined around the best value) and the best pair wins."""
+    give a lower bound on err0, so err0 = max(least-squares err0, bound) (a fixed
+    err0 below the bound is infeasible); err1 is scanned on a grid (refined around
+    the best value) unless fixed, and the best pair wins."""
     lo = y - tol
     span = max(float(y.max() - y.min()), 1e-6)
 
-    def scan(i, j, E):
-        t = np.clip((x - x[i]) / (x[j] - x[i]), 0.0, 1.0)
+    def scan(x0, x1, E):
+        t = _weights(x0, x1, x)
         a = 1.0 - t
         E = E[:, None]
         tail = a <= 0                                   # bins on the plateau
@@ -538,25 +605,36 @@ def _fit_ramp_envelope(x, y, w, tol=0.0):
         with np.errstate(divide="ignore", invalid="ignore"):
             bnd = np.where(tail, -np.inf, (lo - E * t) / np.where(tail, 1.0, a))
         L = bnd.max(axis=1)
-        den = np.sum(w * a * a)
-        e0 = (np.sum(w * a * (y - E * t), axis=1) / den) if den > 0 else L
-        e0 = np.maximum(e0, L)
+        if "err0" in fixed:
+            e0 = np.full(L.shape, fixed["err0"])
+            feas &= e0 >= L - 1e-9
+        else:
+            den = np.sum(w * a * a)
+            e0 = (np.sum(w * a * (y - E * t), axis=1) / den) if den > 0 else L
+            e0 = np.maximum(e0, L)
         r = e0[:, None] * a + E * t - y
         sse = np.where(feas, np.sum(w * r * r, axis=1), np.inf)
         k = int(np.argmin(sse))
         return float(sse[k]), float(E[k, 0]), float(e0[k])
 
-    grid = np.linspace(lo.max(), lo.max() + 0.5 * span, 121)
-    step = grid[1] - grid[0]
+    if "err1" in fixed:
+        grid = np.array([fixed["err1"]])
+    else:
+        grid = np.linspace(lo.max(), lo.max() + 0.5 * span, 121)
     best = None
-    for i in range(x.size - 1):
-        for j in range(i + 1, x.size):
-            sse, e1, e0 = scan(i, j, grid)
-            if best is None or sse < best[0]:
-                best = (sse, i, j, e1, e0)
-    _, i, j, e1, e0 = best
-    sse, e1, e0 = scan(i, j, np.linspace(max(e1 - step, lo.min()), e1 + step, 201))
-    return {"x0": float(x[i]), "x1": float(x[j]), "err0": e0, "err1": e1,
+    for x0, x1 in _candidates(x, fixed):
+        sse, e1, e0 = scan(x0, x1, grid)
+        if np.isfinite(sse) and (best is None or sse < best[0]):
+            best = (sse, x0, x1, e1, e0)
+    if best is None:
+        return None
+    _, x0, x1, e1, e0 = best
+    if grid.size > 1:
+        step = grid[1] - grid[0]
+        sse, e1, e0 = scan(x0, x1, np.linspace(max(e1 - step, lo.min()), e1 + step, 201))
+    else:
+        sse = best[0]
+    return {"x0": float(x0), "x1": float(x1), "err0": e0, "err1": e1,
             "rmse": float(np.sqrt(sse / w.sum()))}
 
 
@@ -580,7 +658,7 @@ def error_models(results, exps, channels, cfg):
             auto = None
             if mode in ("auto", "both"):
                 a = acc[ch][ffilter]
-                auto = fit_ramp(xc, stat_values(a, fstat, 1), a["n"], fcfg)
+                auto = fit_ramp(xc, stat_values(a, fstat, 1), a["n"], fcfg, ch)
                 if auto:
                     auto.update(filter=ffilter, stat=fstat,
                                 plateau=str(fcfg.get("plateau", "fit")).lower())
@@ -655,8 +733,12 @@ def plot(results, exps, channels, cfg, filters, ncyc, models):
                                    f"({filters[a['filter']].get('label', a['filter'])})"
                                    + {"peak": ", flat at peak", "envelope": ", upper envelope"}.get(a.get("plateau"), ""), line)
                 if em.get("show_fit_values", True):
-                    ax.text(0.03, 0.97, f"fit: x0={a['x0']:.1f} x1={a['x1']:.1f}\n"
-                            f"err0={a['err0']:.2f} err1={a['err1']:.2f}",
+                    fx = a.get("fixed") or []
+                    v = {k: (f"{a[k]:.1f}" if k[0] == "x" else f"{a[k]:.2f}")
+                         + ("*" if k in fx else "") for k in RAMP_KEYS}
+                    ax.text(0.03, 0.97, f"fit: x0={v['x0']} x1={v['x1']}\n"
+                            f"err0={v['err0']} err1={v['err1']}"
+                            + ("\n(* fixed)" if fx else ""),
                             transform=ax.transAxes, va="top", ha="left", fontsize=7,
                             zorder=6, bbox=dict(boxstyle="round", fc="white", ec="0.7",
                                                 alpha=0.85))
@@ -705,7 +787,8 @@ def fit_summary(models, exps, channels):
         for ch, a in fits:
             lines.append(f"#   {ch:>3d}: {{x0: {a['x0']:.2f}, x1: {a['x1']:.2f}, "
                          f"err0: {a['err0']:.2f}, err1: {a['err1']:.2f}}}"
-                         f"   # weighted rmse {a['rmse']:.2f}")
+                         f"   # weighted rmse {a['rmse']:.2f}"
+                         + (f", fixed: {', '.join(a['fixed'])}" if a.get("fixed") else ""))
         lines.append(f"#   ObsErrorModelRamp, channels {[ch for ch, _ in fits]}:")
         for k in ("x0", "x1", "err0", "err1"):
             lines.append(f"#     {k}: [{', '.join(f'{a[k]:.2f}' for _, a in fits)}]")
