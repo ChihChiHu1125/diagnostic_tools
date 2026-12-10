@@ -1,7 +1,8 @@
 # Config for mpas_jedi_satbias_offline.py
 #   python mpas_jedi_satbias_offline.py mpas_jedi_satbias_offline.yaml
 #
-# Templates in paths: {expname_tag} {instrument} {type}, and {output_dir} (= satbias_output.dir, after formatting)
+# Templates in satbias_output / tlapmean paths: {expname_tag} {instrument} {type},
+# and {output_dir} (= satbias_output.dir, after formatting)
 
 # a 10-day cycle run, only assimilating conventional obs, and run Hofx at selected cycles
 # predlist1, dataSelCri = cloud_consistent 5.0K
@@ -9,15 +10,30 @@ expname_tag: test_ahi
 
 instruments: [ahi_himawari9]
 
+# ---------------------------------------------------------------------------
+# Data location (same layout as plot_omb_binned.yaml)
+#   Placeholders in path_template: {root} {experiment} {cycle}=YYYYMMDDHH {lead}
+#   {instrument} {type} (= obsout.type) {expname_tag}, and any key under `templates`
+# ---------------------------------------------------------------------------
+root: /home/project/17001770/weather_department/dae/hucc/regional_mpasjedi
+path_template: "{root}/{experiment}/{cycle}/bg/dbOut/obsout_{type}_{instrument}.h5"
+lead: 0
+# templates: {member: mean}       # extra placeholders, e.g. {member} in path_template
+
+experiment: taosun_3dhybrid_ConvDA_6Hourly_BackgroundBlending-6H_selected_times   # one
+                                   # experiment -> one set of coefficients
+
+# cycles: left out -> every YYYYMMDDHH found on disk for path_template (selected times)
+# cycles:
+#   start: 2024091700
+#   end: 2024092700
+#   interval_hours: 6
+# cycles: [2024091700, 2024091706, 2024091712]
+
+skip_missing: true                 # false: stop at the first cycle without an obsout file
+
 obsout:
-  # every YYYYMMDDHH directory under dir is searched
-  dir: /home/project/17001770/weather_department/dae/hucc/regional_mpasjedi/taosun_3dhybrid_ConvDA_6Hourly_BackgroundBlending-6H_selected_times
-  subdir: bg/dbOut
-  type: hofx                                # hofx | da; sets the file name and the default group names
-  filename: obsout_{type}_{instrument}.h5
-  # optional datetime range (inclusive)
-  # start: 2024091700
-  # end:   2024092700
+  type: hofx                       # hofx | da; {type} in path_template and the default group names
 
 # optional; defaults follow obsout.type
 #   hofx: EffectiveQC  / ObsValue / hofx  / ObsBias  / EffectiveError
@@ -29,12 +45,28 @@ groups:
   bias: ObsBias
   err:  EffectiveError
 
-# Predictors: full obsout variable names (a group, e.g. constantPredictor, or a path such as
-# MetaData/sensorZenithAngle), or "all" for every *Predictor group in the obsout files.
+# Predictors, two kinds, mixed freely in one list ("all" = every *Predictor group in the file):
+# (1) read from the obsout file, by full variable name (a group, e.g. constantPredictor, or a
+#     path such as MetaData/sensorZenithAngle)
 #   - constantPredictor                          coefficient name in satbias = name without
 #                                                "Predictor" (here: constant)
 #   - {var: MetaData/sensorZenithAngle, name: sensorZenithAngle}   set the coefficient name
-# (a name without "Predictor" that is not in the file falls back to <name>Predictor)
+#   (a name without "Predictor" that is not in the file falls back to <name>Predictor)
+# (2) computed from file variables: {compute: <kind>, name: <coefficient name>, ...}
+#   compute: ca   cloud effect CA [K], same definition as obs_error.ca / plot_omb_binned
+#                 (B = hofx - bias, O and Bclr all without bias correction):
+#                   method: O14 | H16 | S26       (default O14)
+#                   s26_bclr: clear_sky_hofx | fixed   (S26 only; O14 always clear_sky_group,
+#                                                  H16 always fixed_bclr)
+#                   clear_sky_group: ClearSkyHofX
+#                   fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}   (default)
+#                   power: 1                      CA^power (2, 3 for higher orders)
+#                 default name: ca_<method>[_fixedBclr][_order_<power>]
+#   - {compute: ca, method: S26}                                 -> ca_S26
+#   - {compute: ca, method: S26, s26_bclr: fixed, power: 2}      -> ca_S26_fixedBclr_order_2
+#   Observations with no valid value (e.g. missing ClearSkyHofX) are not used.
+#   NOTE: UFO does not know computed predictors: their coefficients are for offline use
+#   (e.g. a bias source in plot_omb_binned), not for a JEDI satbias input as they are.
 # predictor list 0: [constantPredictor, lapseRatePredictor, lapseRate_order_2Predictor,
 #                    reciprocalCosineZenithAnglePredictor, sineOfLatitudePredictor,
 #                    symmetricCloudImpactIRPredictor, symmetricCloudImpactIR_order_2Predictor,

@@ -6,7 +6,10 @@ Usage:       python mpas_jedi_satbias_offline.py config.yaml
 Date:        Oct. 2026
 
 For each instrument listed in the YAML:
-  (1) collect obsout_{type}_{instrument}.h5 from every YYYYMMDDHH directory under obsout.dir
+  (1) collect the obsout files of every cycle: path_template with {root} {experiment}
+      {cycle}=YYYYMMDDHH {lead} {instrument} {type} {expname_tag} and any key under
+      `templates` (same layout as plot_omb_binned.yaml); cycles: {start, end,
+      interval_hours} or a list, or left out -> every cycle found on disk
   (2) keep the observations that pass all data selection criteria
   (3) solve  beta = [B^-1 + P R^-1 P^T]^-1 [B^-1 beta0 + P R^-1 d],  d = O - B (without BC)
       R is diagonal, from the obsout error group (obs_error.source: file) or from a
@@ -20,16 +23,24 @@ Adding a data selection criterion:
   ctx.read2d(name) reads a group (its first variable) or a full path such as "MetaData/cloudType";
   ctx.groups holds the group names (qc, obs, hofx, bias, err) set in the YAML.
 
-Predictors:
-  `predictors` lists obsout variables by their full name (a group such as constantPredictor,
-  or a path such as MetaData/sensorZenithAngle), optionally {var: ..., name: ...} with the
-  coefficient name in satbias; the default name is the last path element without a
-  trailing "Predictor". "all" takes every *Predictor group.
+Predictors, two kinds (mixed freely in the `predictors` list):
+  read from the file: obsout variables by their full name (a group such as constantPredictor,
+    or a path such as MetaData/sensorZenithAngle), optionally {var: ..., name: ...} with the
+    coefficient name in satbias; the default name is the last path element without a
+    trailing "Predictor". "all" takes every *Predictor group.
+  computed from file variables: {compute: <kind>, name: ..., <parameters>}
+    ca  cloud effect CA (O14 | H16 | S26, s26_bclr clear_sky_hofx | fixed; the same CA as
+        obs_error and plot_omb_binned), raised to `power` (default 1)
+  Adding a computed predictor: write f(ctx, **params) -> (nlocs, nchans) array, decorate it
+  with @register_predictor("my_kind", default_name), use {compute: my_kind, ...} in the YAML.
+  Observations with a non-finite predictor value are not used (for that channel).
 '''
 import csv
+import glob
 import os
 import re
 import sys
+from datetime import datetime, timedelta
 
 import h5py
 import numpy as np
@@ -148,6 +159,40 @@ def compute_ca(b, o, c, method):
         return np.maximum(cm, co)
     return 0.5*(cm + co)
 
+def ca_settings(ca, where):
+    '''(method, bclr, clear_sky_group, fixed_bclr) from a ca block {method, s26_bclr,
+       clear_sky_group, fixed_bclr}; `where` names the YAML block in error messages'''
+    ca = ca or {}
+    method = str(ca.get('method', 'O14')).upper()
+    if method not in CA_METHODS:
+        raise ValueError(f"{where}.method must be one of {list(CA_METHODS)}, not {method}")
+    if method == 'O14':
+        bclr = 'clear_sky_hofx'
+    elif method == 'H16':
+        bclr = 'fixed'
+    else:
+        bclr = str(ca.get('s26_bclr', 'clear_sky_hofx')).lower()
+        if bclr not in ('clear_sky_hofx', 'fixed'):
+            raise ValueError(f"{where}.s26_bclr must be clear_sky_hofx or fixed, not {bclr}")
+    fixed = {int(k): float(v) for k, v in (ca.get('fixed_bclr') or DEFAULT_FIXED_BCLR).items()}
+    return method, bclr, ca.get('clear_sky_group', 'ClearSkyHofX'), fixed
+
+def ca_from_file(ctx, method, bclr, clear_sky_group, fixed_bclr):
+    '''CA (location, channel) from O, B = hofx - bias (without BC) and Bclr'''
+    g = ctx.groups
+    o = ctx.read2d(g['obs']).astype(np.float64)
+    b = ctx.read2d(g['hofx']).astype(np.float64) - ctx.read2d(g['bias'])
+    if bclr == 'clear_sky_hofx':
+        c = ctx.read2d(clear_sky_group).astype(np.float64)
+    else:
+        c = np.array([fixed_bclr.get(ch, np.nan) for ch in ctx.channels])[None, :]
+    return compute_ca(b, o, c, method)
+
+def ca_text(method, bclr, clear_sky_group):
+    form = 'max' if CA_METHODS[method] == 'max' else 'mean'
+    return (f"CA {method} ({form} of one-sided cloud effects, Bclr = "
+            f"{clear_sky_group if bclr == 'clear_sky_hofx' else 'fixed_bclr'})")
+
 def ramp(x, spec):
     '''piecewise-linear error model (UFO ObsErrorModelRamp / Okamoto 2017 Eq. 4):
        err0 for x <= x0, err1 for x >= x1, linear in between'''
@@ -167,20 +212,8 @@ class ObsErrorModel():
             raise ValueError(f"obs_error.source must be file or ramp, not {self.source}")
         if self.source == 'file':
             return
-        ca = cfg.get('ca') or {}
-        self.method = str(ca.get('method', 'O14')).upper()
-        if self.method not in CA_METHODS:
-            raise ValueError(f"obs_error.ca.method must be one of {list(CA_METHODS)}, not {self.method}")
-        if self.method == 'O14':
-            self.bclr = 'clear_sky_hofx'
-        elif self.method == 'H16':
-            self.bclr = 'fixed'
-        else:
-            self.bclr = str(ca.get('s26_bclr', 'clear_sky_hofx')).lower()
-            if self.bclr not in ('clear_sky_hofx', 'fixed'):
-                raise ValueError(f"obs_error.ca.s26_bclr must be clear_sky_hofx or fixed, not {self.bclr}")
-        self.clear_sky_group = ca.get('clear_sky_group', 'ClearSkyHofX')
-        self.fixed_bclr = {int(k): float(v) for k, v in (ca.get('fixed_bclr') or DEFAULT_FIXED_BCLR).items()}
+        (self.method, self.bclr, self.clear_sky_group,
+         self.fixed_bclr) = ca_settings(cfg.get('ca'), 'obs_error.ca')
         self.params = {int(k): v for k, v in (cfg.get('ramp') or {}).items()}
         if not self.params:
             raise ValueError("obs_error.source: ramp needs obs_error.ramp {channel: {x0, x1, err0, err1}}")
@@ -193,10 +226,8 @@ class ObsErrorModel():
     def describe(self):
         if self.source == 'file':
             return f"R from obsout group {self.groups['err']}"
-        bclr = self.clear_sky_group if self.bclr == 'clear_sky_hofx' else 'fixed_bclr'
-        form = 'max' if CA_METHODS[self.method] == 'max' else 'mean'
-        return (f"R from ramp(CA), CA = {self.method} ({form} of one-sided cloud effects, "
-                f"Bclr = {bclr}), ramp = {self.params}")
+        return (f"R from ramp(CA), {ca_text(self.method, self.bclr, self.clear_sky_group)}, "
+                f"ramp = {self.params}")
 
     def check_channels(self, channels):
         if self.source == 'file':
@@ -213,13 +244,7 @@ class ObsErrorModel():
         g = self.groups
         if self.source == 'file':
             return ctx.read2d(g['err']).astype(np.float64)
-        o = ctx.read2d(g['obs']).astype(np.float64)
-        b = ctx.read2d(g['hofx']).astype(np.float64) - ctx.read2d(g['bias'])
-        if self.bclr == 'clear_sky_hofx':
-            c = ctx.read2d(self.clear_sky_group).astype(np.float64)
-        else:
-            c = np.array([self.fixed_bclr.get(ch, np.nan) for ch in ctx.channels])[None, :]
-        cld = compute_ca(b, o, c, self.method)
+        cld = ca_from_file(ctx, self.method, self.bclr, self.clear_sky_group, self.fixed_bclr)
         err = np.full(cld.shape, np.nan)
         for ich, ch in enumerate(ctx.channels):
             if ch in self.params:
@@ -230,8 +255,39 @@ class ObsErrorModel():
 # =========================================================
 # obsout reader
 # =========================================================
+# computed predictors: kind -> (func(ctx, **params) -> (nlocs, nchans), default name(params))
+COMPUTED_PREDICTORS = {}
+
+def register_predictor(kind, default_name):
+    def decorator(func):
+        COMPUTED_PREDICTORS[kind] = (func, default_name)
+        return func
+    return decorator
+
+def _ca_name(p):
+    method, bclr, _, _ = ca_settings(p, 'predictors[ca]')
+    power = int(p.get('power', 1))
+    return (f"ca_{method}" + ("_fixedBclr" if method == 'S26' and bclr == 'fixed' else "")
+            + (f"_order_{power}" if power != 1 else ""))
+
+@register_predictor('ca', _ca_name)
+def predictor_ca(ctx, method='O14', s26_bclr='clear_sky_hofx', clear_sky_group='ClearSkyHofX',
+                 fixed_bclr=None, power=1):
+    '''cloud effect CA [K] (same definition as obs_error.ca), to the power `power`'''
+    st = ca_settings(dict(method=method, s26_bclr=s26_bclr, clear_sky_group=clear_sky_group,
+                          fixed_bclr=fixed_bclr), 'predictors[ca]')
+    return ca_from_file(ctx, *st) ** int(power)
+
+def computed_text(kind, params):
+    if kind == 'ca':
+        st = ca_settings(params, 'predictors[ca]')
+        p = int(params.get('power', 1))
+        return ca_text(*st[:3]) + (f" ^ {p}" if p != 1 else "") + " [computed]"
+    return f"{kind}({params}) [computed]"
+
 def resolve_predictors(spec, fname):
-    '''[(coefficient name, obsout variable)] from the `predictors` list of the YAML'''
+    '''[(coefficient name, source)] from the `predictors` list of the YAML; source is an
+       obsout variable (str) or a computed predictor (kind, params)'''
     with h5py.File(fname, "r") as f:
         if spec == 'all':
             keys = [k for k in f.keys() if k.endswith('Predictor')]
@@ -239,6 +295,19 @@ def resolve_predictors(spec, fname):
             return [(k[:-len('Predictor')], k) for k in keys]
         out = []
         for item in spec:
+            if isinstance(item, dict) and 'compute' in item:
+                params = dict(item)
+                kind = str(params.pop('compute')).lower()
+                name = params.pop('name', None)
+                if kind not in COMPUTED_PREDICTORS:
+                    raise ValueError(f"Unknown computed predictor '{kind}'; available: "
+                                     f"{sorted(COMPUTED_PREDICTORS)}")
+                if kind == 'ca':
+                    ca_settings(params, f"predictors[{name or 'ca'}]")   # check early
+                if name is None:
+                    name = COMPUTED_PREDICTORS[kind][1](params)
+                out.append((str(name), (kind, params)))
+                continue
             if isinstance(item, dict):
                 var, name = str(item['var']), item.get('name')
             else:
@@ -275,13 +344,24 @@ class ObsoutReader():
             self.channels = [int(ch) for ch in f['Channel'][:]]
         pairs = resolve_predictors(predictors, fname)
         self.predictorNames = [n for n, _ in pairs]
-        self.predictorVars  = dict(pairs)          # coefficient name -> obsout variable
-        for n, v in pairs:
-            print(f"  {n:35s} <- {v}")
+        # coefficient name -> buffer key: the obsout variable, or "__computed__<name>"
+        self.predictorVars  = {}
+        self.computed       = {}                   # buffer key -> (kind, params)
+        for n, src in pairs:
+            if isinstance(src, tuple):
+                key = f"__computed__{n}"
+                self.computed[key] = src
+                self.predictorVars[n] = key
+                print(f"  {n:35s} <- {computed_text(*src)}")
+            else:
+                self.predictorVars[n] = src
+                print(f"  {n:35s} <- {src}")
         print(obs_error.describe())
         obs_error.check_channels(self.channels)
-        self.keys = list(dict.fromkeys(list(self.predictorVars.values()) +
-                                       [groups['obs'], groups['hofx'], groups['bias']]))
+        self.file_keys = list(dict.fromkeys([v for v in self.predictorVars.values()
+                                             if v not in self.computed] +
+                                            [groups['obs'], groups['hofx'], groups['bias']]))
+        self.keys = self.file_keys + list(self.computed)
         # _buf[key][ich]: list of selected values from each file; concatenated by finalize()
         self._buf = {key: [[] for _ in self.channels] for key in self.keys + [self.ERR]}
         self.data = None
@@ -300,8 +380,15 @@ class ObsoutReader():
                 if sel.ndim == 1:
                     sel = sel[:, None]
                 mask &= sel
+            values = {key: ctx.read2d(key).astype(np.float64) for key in self.file_keys}
+            for key, (kind, params) in self.computed.items():
+                values[key] = np.asarray(COMPUTED_PREDICTORS[kind][0](ctx, **params), np.float64)
+                if values[key].ndim == 1:
+                    values[key] = np.broadcast_to(values[key][:, None], err.shape)
+                # e.g. no ClearSkyHofX / fixed_bclr for the point: not used
+                mask &= np.isfinite(values[key])
             for key in self.keys:
-                var = ctx.read2d(key).astype(np.float64)
+                var = values[key]
                 for ich in range(len(self.channels)):
                     self._buf[key][ich].append(var[mask[:, ich], ich])
             for ich in range(len(self.channels)):
@@ -541,13 +628,22 @@ def _none_if_null(value):
 def load_config(fname):
     with open(fname, "r") as f:
         cfg = yaml.safe_load(f)
-    for key in ['expname_tag', 'obsout', 'instruments', 'predictors', 'satbias_output']:
+    for key in ['expname_tag', 'path_template', 'experiment', 'instruments', 'predictors',
+                'satbias_output']:
         if key not in cfg:
-            raise KeyError(f"'{key}' is required in {fname}")
-    obs = cfg['obsout']
+            hint = (" (obsout.dir / subdir / filename / start / end were replaced by root, "
+                    "path_template, experiment and cycles, as in plot_omb_binned.yaml)"
+                    if key in ('path_template', 'experiment') else "")
+            raise KeyError(f"'{key}' is required in {fname}{hint}")
+    obs = cfg.get('obsout') or {}
+    for old in ('dir', 'subdir', 'filename', 'start', 'end'):
+        if old in obs:
+            raise KeyError(f"obsout.{old} is no longer used: set root / path_template / "
+                           f"experiment / cycles instead (see mpas_jedi_satbias_offline.yaml)")
     obs.setdefault('type', 'hofx')
-    obs.setdefault('subdir', '')
-    obs.setdefault('filename', 'obsout_{type}_{instrument}.h5')
+    cfg['obsout'] = obs
+    if isinstance(cfg['experiment'], dict):
+        cfg['experiment'] = cfg['experiment']['name']
     if obs['type'] not in DEFAULT_GROUPS:
         raise ValueError(f"obsout.type must be one of {list(DEFAULT_GROUPS)}")
     groups = dict(DEFAULT_GROUPS[obs['type']])
@@ -562,25 +658,49 @@ def load_config(fname):
     cfg['obs_error_model'] = ObsErrorModel(cfg.get('obs_error'), groups)
     return cfg
 
-def find_obsout_files(obs, fmt):
-    # every YYYYMMDDHH directory under obsout.dir, optionally within [start, end]
-    pattern = re.compile(r'^\d{10}$')
-    datetimes = sorted(d for d in os.listdir(obs['dir'])
-                       if pattern.match(d) and os.path.isdir(os.path.join(obs['dir'], d)))
-    if obs.get('start') is not None:
-        datetimes = [d for d in datetimes if int(d) >= int(obs['start'])]
-    if obs.get('end') is not None:
-        datetimes = [d for d in datetimes if int(d) <= int(obs['end'])]
+def build_cycles(spec):
+    # {start, end, interval_hours} or a list of YYYYMMDDHH (as in plot_omb_binned)
+    if isinstance(spec, (list, tuple)):
+        return [str(c) for c in spec]
+    t0 = datetime.strptime(str(spec["start"]), "%Y%m%d%H")
+    t1 = datetime.strptime(str(spec["end"]), "%Y%m%d%H")
+    dt = timedelta(hours=int(spec.get("interval_hours", 6)))
+    out, t = [], t0
+    while t <= t1:
+        out.append(t.strftime("%Y%m%d%H"))
+        t += dt
+    return out
+
+def obsout_path(cfg, fmt, cycle):
+    return cfg['path_template'].format(root=cfg.get('root', ''), experiment=cfg['experiment'],
+                                       cycle=cycle, lead=cfg.get('lead', 0),
+                                       **dict(cfg.get('templates') or {}), **fmt)
+
+def find_obsout_files(cfg, fmt):
+    # the obsout file of every cycle; without `cycles`, every YYYYMMDDHH found on disk
+    if cfg.get('cycles') is None:
+        marker = '@@CYCLE@@'
+        tmpl = obsout_path(cfg, fmt, marker)
+        head, tail = tmpl.split(marker, 1)
+        rx = re.compile(re.escape(head) + r'(\d{10})' + re.escape(tail).replace(re.escape(marker), r'\1'))
+        found = glob.glob(glob.escape(head) + '[0-9]' * 10 + glob.escape(tail).replace(marker, '[0-9]' * 10))
+        cycles = sorted({m.group(1) for m in map(rx.fullmatch, found) if m})
+        print(f"cycles: not set, {len(cycles)} found on disk"
+              + (f" ({cycles[0]} - {cycles[-1]})" if cycles else ""))
+    else:
+        cycles = build_cycles(cfg['cycles'])
     fnames, missing = [], []
-    for d in datetimes:
-        fname = os.path.join(obs['dir'], d, obs['subdir'], obs['filename'].format(**fmt))
+    for c in cycles:
+        fname = obsout_path(cfg, fmt, c)
         if os.path.exists(fname):
             fnames.append(fname)
+        elif cfg.get('skip_missing', True):
+            missing.append(c)
         else:
-            missing.append(d)
-    print(f"Found {len(fnames)} obsout files in {len(datetimes)} datetime directories")
+            raise FileNotFoundError(fname)
+    print(f"Found {len(fnames)} obsout files for {len(cycles)} cycles")
     if missing:
-        print(f"Warning: no obsout file at {missing}")
+        print(f"Warning: no obsout file at {' '.join(missing)}")
     return fnames
 
 def run_instrument(cfg, instrument):
@@ -592,7 +712,7 @@ def run_instrument(cfg, instrument):
     fmt['output_dir'] = output_dir
     os.makedirs(output_dir, exist_ok=True)
 
-    obsout_fnames = find_obsout_files(cfg['obsout'], fmt)
+    obsout_fnames = find_obsout_files(cfg, fmt)
     if not obsout_fnames:
         print(f"Warning: no obsout files for {instrument}, skipped")
         return
@@ -632,6 +752,7 @@ if __name__ == "__main__":
         sys.exit(0)
     cfg = load_config(sys.argv[1])
     print("expname_tag:", cfg['expname_tag'])
+    print("experiment:", cfg['experiment'])
     print("groups:", cfg['groups'])
     print("data_selection:", cfg['criteria'])
     for instrument in cfg['instruments']:
