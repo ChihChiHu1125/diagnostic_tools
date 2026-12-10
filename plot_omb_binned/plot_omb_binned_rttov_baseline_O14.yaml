@@ -193,7 +193,7 @@ plot:
   normalized_omb:
     enabled: true
     filter: QC                 # one of `filters` above
-    error: file                # sigma: file   -> EffectiveError of the obsout file
+    error: auto                # sigma: file   -> EffectiveError of the obsout file
                                #        manual -> ramp(x.var) with error_model.channels
                                #        auto   -> ramp(x.var) fitted as error_model.fit,
                                #                  per experiment/channel (reads the files twice)

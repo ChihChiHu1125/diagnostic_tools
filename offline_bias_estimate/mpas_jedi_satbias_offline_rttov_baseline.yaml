@@ -1,0 +1,106 @@
+# Config for mpas_jedi_satbias_offline.py
+#   python mpas_jedi_satbias_offline.py mpas_jedi_satbias_offline.yaml
+#
+# Templates in paths: {expname_tag} {instrument} {type}, and {output_dir} (= satbias_output.dir, after formatting)
+
+# a 10-day cycle run, only assimilating conventional obs, and run Hofx at selected cycles
+# predlist1, dataSelCri = cloud_consistent 5.0K
+expname_tag: rttov_baseline
+
+instruments: [ahi_himawari9]
+
+obsout:
+  # every YYYYMMDDHH directory under dir is searched
+  dir: /home/project/17001770/weather_department/dae/hucc/regional_mpasjedi/taosun_3dhybrid_ConvDA_6Hourly_BackgroundBlending-6H_selected_times
+  subdir: bg/dbOut
+  type: hofx                                # hofx | da; sets the file name and the default group names
+  filename: obsout_{type}_{instrument}.h5
+  # optional datetime range (inclusive)
+  # start: 2024091700
+  # end:   2024092700
+
+# optional; defaults follow obsout.type
+#   hofx: EffectiveQC  / ObsValue / hofx  / ObsBias  / EffectiveError
+#   da:   EffectiveQC0 / ObsValue / hofx0 / ObsBias0 / EffectiveError0
+groups:
+  qc:   EffectiveQC
+  obs:  ObsValue
+  hofx: hofx
+  bias: ObsBias
+  err:  EffectiveError
+
+# Predictors: full obsout variable names (a group, e.g. constantPredictor, or a path such as
+# MetaData/sensorZenithAngle), or "all" for every *Predictor group in the obsout files.
+#   - constantPredictor                          coefficient name in satbias = name without
+#                                                "Predictor" (here: constant)
+#   - {var: MetaData/sensorZenithAngle, name: sensorZenithAngle}   set the coefficient name
+# (a name without "Predictor" that is not in the file falls back to <name>Predictor)
+# predictor list 0: [constantPredictor, lapseRatePredictor, lapseRate_order_2Predictor,
+#                    reciprocalCosineZenithAnglePredictor, sineOfLatitudePredictor,
+#                    symmetricCloudImpactIRPredictor, symmetricCloudImpactIR_order_2Predictor,
+#                    symmetricCloudImpactIR_order_3Predictor]
+predictors:
+  - constantPredictor
+  - symmetricCloudImpactIRPredictor
+  - symmetricCloudImpactIR_order_2Predictor
+  - symmetricCloudImpactIR_order_3Predictor
+
+# Observation error for R = diag(err^2)
+#   source: file -> obsout error group (groups.err, e.g. EffectiveError)
+#           ramp -> piecewise-linear in the cloud effect CA, parameters per channel below
+#                   (err0 for CA <= x0, err1 for CA >= x1, linear in between; same as
+#                    plot_omb_binned / UFO ObsErrorModelRamp). Channels without
+#                    parameters are not used.
+#   ca.method (B = hofx - bias, O and Bclr all without bias correction):
+#     O14 -> [max(Bclr - B, 0) + max(Bclr - O, 0)]/2, Bclr = clear_sky_group
+#     H16 -> same mean form, Bclr = fixed_bclr[channel]
+#     S26 -> max(max(Bclr - B, 0), max(Bclr - O, 0)), Bclr from s26_bclr: clear_sky_hofx | fixed
+obs_error:
+  source: file
+  ca:
+    method: O14
+    s26_bclr: clear_sky_hofx   # only for method S26 (O14 always ClearSkyHofX, H16 always fixed):
+                               #   clear_sky_hofx -> Bclr = clear-sky BT from the obsout (clear_sky_group)
+                               #   fixed          -> Bclr = fixed_bclr[channel]
+    clear_sky_group: ClearSkyHofX
+    fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}
+  ramp:
+    8:  {x0: 0.5, x1: 17.0, err0: 3.00, err1: 13.4}
+    9:  {x0: 0.5, x1: 22.5, err0: 3.50, err1: 16.8}
+    10: {x0: 0.5, x1: 27.5, err0: 3.10, err1: 20.0}
+    13: {x0: 0.5, x1: 36.0, err0: 2.56, err1: 40.5}
+
+# initial satbias (beta0 and its error variance); null = start from zero beta with prior_variance
+satbias_input: null
+# satbias_input: /path/to/satbias_{instrument}.h5
+
+# prior error variance of beta, only used when satbias_input is null (or the file does not exist),
+# and for predictors/channels missing in satbias_input.
+# scalar for all predictors, or per predictor with an optional default:
+#   prior_variance: {default: 1.0e+20, constant: 1.0, lapseRate: 0.01}
+prior_variance: 1.0e+20
+
+# inflation applied to BiasCoefficientErrors read from satbias_input
+prior_err_inflation: 1.0
+
+satbias_output:
+  dir: /home/project/17001770/weather_department/dae/hucc/VarBC_stats/offline_satbias_files/{expname_tag}/coeff
+  h5:  satbias_{instrument}.h5
+  csv: satbias_{instrument}.csv             # null = no csv
+
+# applied in order and combined with AND; observations with err <= 0 or non-finite are always dropped
+#   qc_pass                                   QC flag == 0
+#   cloud_consistent   threshold, clear_bt_group, require_clear_warmest
+#   variable_range     var, min, max          e.g. {name: variable_range, var: MetaData/sensorZenithAngle, max: 60}
+#   variable_in        var, values            e.g. {name: variable_in, var: MetaData/cloudType, values: [6]}
+# new criteria: see register_criterion in mpas_jedi_satbias_offline.py
+data_selection:
+  - name: qc_pass
+ #- name: cloud_consistent
+ #   threshold: 5.0
+
+# recompute the lapse rate mean from the selected samples (the obsout lapseRate is tlapse - input mean)
+tlapmean:
+  update: false
+  input:  null
+  output: '{output_dir}/{instrument}_tlapmean.txt'
