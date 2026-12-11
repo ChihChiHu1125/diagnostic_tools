@@ -26,6 +26,15 @@ cycles:
 
 skip_missing: true
 
+# Fast re-plotting: read the binned .txt table of an earlier run instead of the obsout
+# files (no data reading). Plot settings, curves and error_model (incl. a new fit) can
+# be changed; x.range, x.bin_width and the filters must match the run that wrote it.
+# The table is not rewritten; new fitted values go to <...>_fit.txt.
+input:
+  from_table: false
+  # table: ./figs/xxx_OmB-vs-CA-H16_BC_2024091613-2024091712_0hr.txt   # default: the table
+  #                                                                    # this yaml writes
+
 channels: [8, 9, 10, 13]   # columns of the figure
 
 # ---------------------------------------------------------------------------
@@ -36,19 +45,45 @@ bias_correction: true
 bias:
   group: ObsBias
   hofx_includes_bias: true   # true: hofx = H(x) + ObsBias (JEDI default)
+  compare_nobc: false        # with bias_correction: true, also draw O-B without BC
+                             # (dashed, lighter): conditional mean in the line and
+                             # density plots, a second normalized O-B curve (same σ)
+  source: file               # bias added for the bias-corrected model BT:
+                             #   file    -> obsout <group> (as applied in that run)
+                             #   offline -> coefficients of offline_bias_estimate x
+                             #              predictors of the obsout file (bias.offline)
+                             # (new sources: @register_bias_source in plot_omb_binned.py)
+  # offline:                 # only for source: offline
+  #   # satbias h5 written by offline_bias_estimate; placeholders {root} {experiment} {cycle}
+  #   # {lead} and the keys under `templates`
+  #   satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_alldata/satbias_ahi-cld_himawari9.h5
+  #   # same syntax (and coefficient names) as `predictors` in the offline yaml; left
+  #   # out -> every coefficient of the satbias file from the obsout group <name>Predictor
+  #   predictors:
+  #     - constantPredictor
+  #   # - {compute: ca, method: H16, fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}}
+  #   # only if the offline run had tlapmean.update: true (its input and output files)
+  #   tlapmean: {input: null, output: null}
+  #   tag: offline             # file names get BC-<tag>
 clear_sky_group: ClearSkyHofX
 
-# Clear-sky BT (Bclr) used by CA = (|B - Bclr| + |O - Bclr|)/2 and by cloud_obs / cloud_model
-#   method: clear_sky_hofx -> Bclr = <clear_sky_group>/brightnessTemperature from the file
-#           fixed          -> Bclr = fixed_bclr[channel] (K) for every location;
-#                             written in the title, "-fixedBclr" in the file names
+# Cloud effect CA (B, O, Bclr all WITHOUT bias correction; only BT colder than Bclr counts)
+#   method: O14 -> CA = [max(Bclr - B, 0) + max(Bclr - O, 0)]/2, Bclr = ClearSkyHofX (default;
+#                  one-sided variant of Okamoto et al. 2014)
+#           H16 -> same mean form, Bclr = fixed_bclr[channel]  (Harnisch et al. 2016, BT_lim)
+#           S26 -> CA = max(max(Bclr - B, 0), max(Bclr - O, 0))  (Shi et al. 2026),
+#                  Bclr from s26_bclr: clear_sky_hofx | fixed
+#   Written in the titles; file names get -O14 / -H16 / -S26 (-S26-fixedBclr)
 ca:
-  method: fixed
+  method: H16
+  s26_bclr: clear_sky_hofx   # only for method S26 (O14 always ClearSkyHofX, H16 always fixed):
+                             #   clear_sky_hofx -> Bclr = clear-sky BT from the obsout (clear_sky_group)
+                             #   fixed          -> Bclr = fixed_bclr[channel]
   fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}   # default = SymmCldImpact btlim
 
 # ---------------------------------------------------------------------------
 # x axis
-#   var: CA          symmetric cloud impact (|B-Bclr| + |O-Bclr|)/2   (default, as in the paper)
+#   var: CA          cloud effect, see ca.method above (default)
 #        cloud_obs   Bclr - O        cloud_model   Bclr - B
 #        obs  hofx  omb
 #   (new variables: add a @register_var function in plot_omb_binned.py)
@@ -117,12 +152,81 @@ plot:
       weight: sqrt             # per-bin weight: sqrt(N) | count (N) | equal
       min_count: 100           # ignore bins with fewer samples
       # x_max: 40              # ignore bins above this x
+      plateau: fit             # fit  -> flat part err1 fitted (~ mean of the tail)
+                               # peak -> rise to the highest bin, flat from there on
+                               #         (x1, err1 = position, value of the maximum)
+                               # envelope -> line on or above every bin (curve under the
+                               #         line, plateau touches its top), slope by least
+                               #         squares within that
+      # envelope_tol: 0.0      # envelope: allowed excess of a bin over the line
+      # fixed: {x0: 0.5}       # keep these parameters, fit only the others; any of
+      #                        # x0 x1 err0 err1, one value or {channel: value},
+      #                        # e.g. {x0: 0.5, err0: {8: 3.0, 13: 2.56}}
     channels:                  # manual values (mode: manual | both)
       8:  {x0: 0.5, x1: 17.0, err0: 3.00, err1: 13.4}
       9:  {x0: 0.5, x1: 22.5, err0: 3.50, err1: 16.8}
       10: {x0: 0.5, x1: 27.5, err0: 3.10, err1: 20.0}
       13: {x0: 0.5, x1: 36.0, err0: 2.56, err1: 40.5}
   # figsize: [16.2, 8.4]   # default: 3.9 per channel x 3.4 per experiment
+  # Density plot of x (x.var, default CA) and O-B after Okamoto (2017, QJRMS 143:1517,
+  # Fig. 4; Fig. 3 = before QC: filter: all, bust_lines: true). Moved here from
+  # plot_omb_dist (plot.cloud_impact). Rows = experiments, columns = channels.
+  #   colour = log10(number per bin); counts also saved as <...>.npz so that
+  #   input.from_table can re-plot it without reading the obsout files
+  # Output: <prefix>_<x.var><ca tag>-OmB_<BC|noBC>_<cycles>_<lead>hr.<format>
+  density:
+    enabled: true
+    filter: QC                 # one of `filters` above (Okamoto Fig. 4: QC; Fig. 3: all)
+    bin_width: 1.0             # K, on both axes; x range = x.range above (per channel too)
+    omb_range: x               # K, y axis: x -> [-max, +max] of x.range (per channel),
+                               # or [lo, hi], or {channel: [lo, hi]}
+    bust_lines: false          # true -> long dashed |O-B| = bust_factor * x for x > bust_ca_min
+    bust_factor: 1.8
+    bust_ca_min: 3.0
+    normalize: false           # true -> fraction of points in the panel
+    cmap: okamoto              # okamoto (discrete jet-like) or any matplotlib name
+    level_step: 0.25           # colour step in log10 units (4 colours per decade)
+    show_stats: true           # N, O-B mean/SD, x mean in the lower-right corner
+    contours: true             # log10 contour lines: true -> every whole decade,
+                               # list -> these log10 values, e.g. [1, 2, 3], false -> none
+    contour_smooth: 1          # 3x3 smoothing passes for the contours (0 = raw counts)
+    contour_labels: true
+    contour_color: k
+    contour_linewidth: 0.7
+    lines: [mean]              # conditional O-B statistics per x bin (x.bin_width, same
+                               # numbers as the line plot, same filter): mean | std | rms,
+                               # e.g. [{name: mean, color: k, label: conditional mean}]; [] -> none
+    # vmin: 1                  # optional colour-scale limits (rounded out to whole decades)
+    # vmax: 1.0e4
+    # figsize: [14.8, 7.5]     # default: 3.6 per channel x 3.0 per experiment
+    # npz: ./figs/xxx.npz      # from_table: density counts to read (default: the one
+    #                          # this yaml writes)
+  # Normalized O-B histogram, O-B / sigma (moved here from plot_omb_dist).
+  # One panel per channel, experiments overlaid; mean/std/rms use all samples of the
+  # filter (also outside hist_range). Counts also saved as <...>.npz for from_table.
+  # Output: <prefix>_NormOmB-<err>_<BC|noBC>_<cycles>_<lead>hr.<format>
+  normalized_omb:
+    enabled: true
+    filter: QC                 # one of `filters` above
+    error: file                # sigma: file   -> EffectiveError of the obsout file
+                               #        manual -> ramp(x.var) with error_model.channels
+                               #        auto   -> ramp(x.var) fitted as error_model.fit,
+                               #                  per experiment/channel (reads the files twice)
+                               # x.var / CA = the same as all other figures (ca.method)
+                               # file name: NormOmB-EffErr | -ramp-<x> | -rampfit-<x>
+    hist_range: [-6.0, 6.0]    # range used to build the bins
+    xlim: [-4.0, 4.0]          # x-axis range shown (default = hist_range)
+    bin_width: 0.1
+    clip_to_edges: true        # true -> values outside hist_range piled into the edge bins
+                               # false -> left out of the histogram
+    gaussian: true             # overlay N(0,1) reference
+    style: line                # line -> curve through bin centers; hist -> bar histogram
+    density: true              # true -> PDF; false -> counts
+    log_y: true
+    stats_loc: lower center    # stats box: lower left | lower center | lower right
+    ncols: 2                   # panels per row
+    figsize: [11, 8]
+    # npz: ./figs/xxx.npz      # from_table: counts to read (default: the one this yaml writes)
 
 # ---------------------------------------------------------------------------
 # Output: <prefix>_OmB-vs-<x.var>_<BC|noBC>_<cycles>_<lead>hr.<format> (+ .txt table)

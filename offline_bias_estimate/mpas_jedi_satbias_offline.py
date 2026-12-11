@@ -1,0 +1,914 @@
+#!/usr/bin/env python3
+'''
+Description: Offline estimator of the VarBC coefficients and their error variances for the MPAS-JEDI
+             radiance DA. YAML-driven version of mpas_jedi_satbias_estimator.py and its PBS shell driver.
+Usage:       python mpas_jedi_satbias_offline.py config.yaml
+Date:        Oct. 2026
+
+For each instrument listed in the YAML:
+  (1) collect the obsout files of every cycle: path_template with {root} {experiment}
+      {cycle}=YYYYMMDDHH {lead} {instrument} {type} {expname_tag} and any key under
+      `templates` (same layout as plot_omb_binned.yaml); cycles: {start, end,
+      interval_hours} or a list, or left out -> every cycle found on disk
+  (2) keep the observations that pass all data selection criteria
+  (3) solve  beta = [B^-1 + P R^-1 P^T]^-1 [B^-1 beta0 + P R^-1 d],  d = O - B (without BC)
+      R is diagonal, from the obsout error group (obs_error.source: file) or from a
+      piecewise-linear error model in the cloud effect CA (obs_error.source: ramp)
+  (4) write satbias_{instrument}.h5 (MPAS-JEDI format) and, optionally, a csv summary
+
+Adding a data selection criterion:
+  write a function f(ctx, **params) that returns a bool array of shape (nlocs, nchans)
+  (or (nlocs,), applied to all channels), decorate it with @register_criterion("my_name"),
+  then use it in the YAML as  data_selection: [{name: my_name, param1: ...}]
+  ctx.read2d(name) reads a group (its first variable) or a full path such as "MetaData/cloudType";
+  ctx.groups holds the group names (qc, obs, hofx, bias, err) set in the YAML.
+
+Predictors, two kinds (mixed freely in the `predictors` list):
+  read from the file: obsout variables by their full name (a group such as constantPredictor,
+    or a path such as MetaData/sensorZenithAngle), optionally {var: ..., name: ...} with the
+    coefficient name in satbias; the default name is the last path element without a
+    trailing "Predictor". "all" takes every *Predictor group.
+  computed from file variables: {compute: <kind>, name: ..., <parameters>}
+    ca  cloud effect CA (O14 | H16 | S26, s26_bclr clear_sky_hofx | fixed; the same CA as
+        obs_error and plot_omb_binned), raised to `power` (default 1)
+  Adding a computed predictor: write f(ctx, **params) -> (nlocs, nchans) array, decorate it
+  with @register_predictor("my_kind", default_name), use {compute: my_kind, ...} in the YAML.
+  Observations with a non-finite predictor value are not used (for that channel).
+'''
+import csv
+import glob
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta
+
+import h5py
+import numpy as np
+import yaml
+
+DEFAULT_GROUPS = {
+    'hofx': dict(qc='EffectiveQC',  obs='ObsValue', hofx='hofx',  bias='ObsBias',  err='EffectiveError'),
+    'da':   dict(qc='EffectiveQC0', obs='ObsValue', hofx='hofx0', bias='ObsBias0', err='EffectiveError0'),
+}
+DEFAULT_PRIOR_VARIANCE = 1.0e20
+
+
+# =========================================================
+# data selection criteria
+# =========================================================
+CRITERIA = {}
+
+def register_criterion(name):
+    def decorator(func):
+        CRITERIA[name] = func
+        return func
+    return decorator
+
+class FileContext():
+    '''Read access to one obsout file, handed to every data selection criterion.'''
+    def __init__(self, hdf5, groups, channels):
+        self.hdf5     = hdf5
+        self.groups   = groups
+        self.channels = channels
+        self._cache   = {}
+
+    def read(self, name):
+        # name is a group (its first variable is read, as each obsout group holds one variable)
+        # or a full variable path, e.g. "MetaData/cloudType"
+        if name not in self._cache:
+            obj = self.hdf5[name]
+            if isinstance(obj, h5py.Group):
+                obj = obj[list(obj.keys())[0]]
+            self._cache[name] = obj[...]
+        return self._cache[name]
+
+    def read2d(self, name):
+        # (location, channel); 1-D variables are broadcast to all channels
+        var = self.read(name)
+        if var.ndim == 1:
+            var = np.broadcast_to(var[:, None], (var.shape[0], len(self.channels)))
+        return var
+
+@register_criterion('qc_pass')
+def qc_pass(ctx):
+    '''Observations that passed all UFO QC (QC flag == 0).'''
+    return ctx.read2d(ctx.groups['qc']) == 0
+
+# Clear-sky BT for the cloud criteria (independent of obs_error.ca). Both the observed and
+# the model cloud are needed, so only the methods that keep them apart are allowed:
+#   O14: Bclr from the obsout group clear_sky_group
+#   H16: Bclr = fixed_bclr per channel
+CRITERION_CLOUD_METHODS = ('O14', 'H16')
+CRITERION_CLEAR_SKY_GROUP = 'clearBkgBrightnessTemperaturePredictor'
+VALID_BT_MAX = 1.0e10    # larger |BT| is an IODA fill value
+FILL_ABS_MAX = 1.0e30    # larger |value| of any variable is an IODA fill value
+
+_CRITERION_WARNED = set()
+
+def warn_missing_channels(where, missing):
+    '''print once per setting and channel list: those channels get no observations'''
+    key = (where, tuple(missing))
+    if missing and key not in _CRITERION_WARNED:
+        _CRITERION_WARNED.add(key)
+        print(f"Warning: no {where} for channels {missing}: no observations used")
+
+def per_channel(value, channels, where):
+    '''a scalar, or {channel: value} -> array (channel,); NaN (no observations) for
+       channels missing from the dict'''
+    if not isinstance(value, dict):
+        return np.full(len(channels), float(value))
+    value = {int(k): float(v) for k, v in value.items()}
+    warn_missing_channels(where, [ch for ch in channels if ch not in value])
+    return np.array([value.get(ch, np.nan) for ch in channels])
+
+def criterion_bt(ctx, method, clear_sky_group, fixed_bclr, where):
+    '''(obsBT, modelBT, Bclr, valid) as (location, channel); modelBT = hofx - bias (without BC);
+       valid is False where any of them is missing'''
+    method = str(method).upper()
+    if method not in CRITERION_CLOUD_METHODS:
+        raise ValueError(f"{where}.method must be one of {list(CRITERION_CLOUD_METHODS)}, not {method}"
+                         + (" (S26 combines the observed and model clouds into one CA)"
+                            if method == 'S26' else ''))
+    g = ctx.groups
+    o = ctx.read2d(g['obs']).astype(np.float64)
+    b = ctx.read2d(g['hofx']).astype(np.float64) - ctx.read2d(g['bias'])
+    if method == 'O14':
+        c = ctx.read2d(clear_sky_group).astype(np.float64)
+    else:
+        fixed = {int(k): float(v) for k, v in (fixed_bclr or DEFAULT_FIXED_BCLR).items()}
+        warn_missing_channels(f"{where}.fixed_bclr", [ch for ch in ctx.channels if ch not in fixed])
+        c = np.broadcast_to(np.array([fixed.get(ch, np.nan) for ch in ctx.channels])[None, :], o.shape)
+    valid = np.ones(o.shape, dtype=bool)
+    for x in (o, b, c):
+        valid &= np.isfinite(x) & (np.abs(x) < VALID_BT_MAX)
+    return o, b, c, valid
+
+@register_criterion('cloud_consistent')
+def cloud_consistent(ctx, threshold=5.0, method='O14', clear_sky_group=CRITERION_CLEAR_SKY_GROUP,
+                     fixed_bclr=None, require_clear_warmest=True, clear_bt_group=None):
+    '''Observation and model agree on the cloud impact: |cld_obs - cld_model| < threshold,
+       cld = max(Bclr - BT, 0); optionally also Bclr >= max(obsBT, modelBT).
+       threshold: one value or {channel: value}; Bclr follows method (O14 | H16).
+       clear_bt_group is the old name of clear_sky_group.'''
+    if clear_bt_group is not None:
+        clear_sky_group = clear_bt_group
+    o, b, c, valid = criterion_bt(ctx, method, clear_sky_group, fixed_bclr, 'cloud_consistent')
+    thr = per_channel(threshold, ctx.channels, 'cloud_consistent.threshold')
+    with np.errstate(invalid='ignore'):
+        cld_obs   = np.maximum(c - o, 0)
+        cld_model = np.maximum(c - b, 0)
+        mask = valid & (np.abs(cld_obs - cld_model) < thr[None, :])
+        if require_clear_warmest:
+            mask &= c >= np.maximum(o, b)
+    return mask
+
+@register_criterion('only_clear_clear')
+def only_clear_clear(ctx, threshold, method='O14', clear_sky_group=CRITERION_CLEAR_SKY_GROUP,
+                     fixed_bclr=None):
+    '''Clear in both observation and model: |obsBT - Bclr| < threshold and
+       |modelBT - Bclr| < threshold. threshold: one value or {channel: value};
+       Bclr follows method (O14 | H16).'''
+    o, b, c, valid = criterion_bt(ctx, method, clear_sky_group, fixed_bclr, 'only_clear_clear')
+    thr = per_channel(threshold, ctx.channels, 'only_clear_clear.threshold')[None, :]
+    with np.errstate(invalid='ignore'):
+        return valid & (np.abs(o - c) < thr) & (np.abs(b - c) < thr)
+
+@register_criterion('variable_range')
+def variable_range(ctx, var, min=None, max=None):
+    '''min <= var <= max; either bound may be omitted.'''
+    values = ctx.read2d(var)
+    mask = np.ones(values.shape, dtype=bool)
+    if min is not None:
+        mask &= values >= min
+    if max is not None:
+        mask &= values <= max
+    return mask
+
+@register_criterion('variable_in')
+def variable_in(ctx, var, values):
+    '''var is one of values, e.g. MetaData/cloudType in [6].'''
+    return np.isin(ctx.read2d(var), values)
+
+def build_criteria(items):
+    criteria = []
+    for item in items:
+        if isinstance(item, str):
+            item = {'name': item}
+        params = dict(item)
+        name   = params.pop('name')
+        if name not in CRITERIA:
+            raise ValueError(f"Unknown data selection criterion '{name}'; available: {sorted(CRITERIA)}")
+        criteria.append((name, params))
+    return criteria
+
+
+# =========================================================
+# observation error model (R)
+# =========================================================
+DEFAULT_FIXED_BCLR = {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}   # K (btlim of SymmCldImpact)
+
+# ca.method -> how model and observation cloud effects are combined (same as plot_omb_*)
+#   O14: mean, Bclr = ClearSkyHofX   (one-sided variant of Okamoto et al. 2014)
+#   H16: mean, Bclr = fixed_bclr     (Harnisch et al. 2016, BT_lim per channel)
+#   S26: max,  Bclr = ca.s26_bclr    (Shi et al. 2026; clear_sky_hofx or fixed)
+CA_METHODS = {'O14': 'mean', 'H16': 'mean', 'S26': 'max'}
+
+def compute_ca(b, o, c, method):
+    '''cloud effect from model BT b, observed BT o and clear-sky BT c (all without bias
+       correction); only BT colder than Bclr counts:
+         mean (O14, H16): [max(c - b, 0) + max(c - o, 0)] / 2
+         max  (S26):       max(max(c - b, 0), max(c - o, 0))'''
+    cm, co = np.maximum(c - b, 0.0), np.maximum(c - o, 0.0)
+    if CA_METHODS[method] == 'max':
+        return np.maximum(cm, co)
+    return 0.5*(cm + co)
+
+def ca_settings(ca, where):
+    '''(method, bclr, clear_sky_group, fixed_bclr) from a ca block {method, s26_bclr,
+       clear_sky_group, fixed_bclr}; `where` names the YAML block in error messages'''
+    ca = ca or {}
+    method = str(ca.get('method', 'O14')).upper()
+    if method not in CA_METHODS:
+        raise ValueError(f"{where}.method must be one of {list(CA_METHODS)}, not {method}")
+    if method == 'O14':
+        bclr = 'clear_sky_hofx'
+    elif method == 'H16':
+        bclr = 'fixed'
+    else:
+        bclr = str(ca.get('s26_bclr', 'clear_sky_hofx')).lower()
+        if bclr not in ('clear_sky_hofx', 'fixed'):
+            raise ValueError(f"{where}.s26_bclr must be clear_sky_hofx or fixed, not {bclr}")
+    fixed = {int(k): float(v) for k, v in (ca.get('fixed_bclr') or DEFAULT_FIXED_BCLR).items()}
+    return method, bclr, ca.get('clear_sky_group', 'ClearSkyHofX'), fixed
+
+def ca_from_file(ctx, method, bclr, clear_sky_group, fixed_bclr):
+    '''CA (location, channel) from O, B = hofx - bias (without BC) and Bclr'''
+    g = ctx.groups
+    o = ctx.read2d(g['obs']).astype(np.float64)
+    b = ctx.read2d(g['hofx']).astype(np.float64) - ctx.read2d(g['bias'])
+    if bclr == 'clear_sky_hofx':
+        c = ctx.read2d(clear_sky_group).astype(np.float64)
+    else:
+        c = np.array([fixed_bclr.get(ch, np.nan) for ch in ctx.channels])[None, :]
+    return compute_ca(b, o, c, method)
+
+def ca_text(method, bclr, clear_sky_group):
+    form = 'max' if CA_METHODS[method] == 'max' else 'mean'
+    return (f"CA {method} ({form} of one-sided cloud effects, Bclr = "
+            f"{clear_sky_group if bclr == 'clear_sky_hofx' else 'fixed_bclr'})")
+
+def ramp(x, spec):
+    '''piecewise-linear error model (UFO ObsErrorModelRamp / Okamoto 2017 Eq. 4):
+       err0 for x <= x0, err1 for x >= x1, linear in between'''
+    return np.interp(x, [float(spec['x0']), float(spec['x1'])],
+                     [float(spec['err0']), float(spec['err1'])])
+
+class ObsErrorModel():
+    '''Observation error (location, channel) used for R = diag(err^2).
+         source: file -> the obsout error group (groups.err)
+                 ramp -> ramp(CA) with the user parameters per channel; CA from O,
+                         B = hofx - bias (without BC) and Bclr following ca.method'''
+    def __init__(self, cfg, groups):
+        cfg = cfg or {}
+        self.groups = groups
+        self.source = str(cfg.get('source', 'file')).lower()
+        if self.source not in ('file', 'ramp'):
+            raise ValueError(f"obs_error.source must be file or ramp, not {self.source}")
+        if self.source == 'file':
+            return
+        (self.method, self.bclr, self.clear_sky_group,
+         self.fixed_bclr) = ca_settings(cfg.get('ca'), 'obs_error.ca')
+        self.params = {int(k): v for k, v in (cfg.get('ramp') or {}).items()}
+        if not self.params:
+            raise ValueError("obs_error.source: ramp needs obs_error.ramp {channel: {x0, x1, err0, err1}}")
+        for ch, spec in self.params.items():
+            missing = [k for k in ('x0', 'x1', 'err0', 'err1') if k not in spec]
+            if missing:
+                raise ValueError(f"obs_error.ramp channel {ch} misses {missing}")
+        self._warned = False
+
+    def describe(self):
+        if self.source == 'file':
+            return f"R from obsout group {self.groups['err']}"
+        return (f"R from ramp(CA), {ca_text(self.method, self.bclr, self.clear_sky_group)}, "
+                f"ramp = {self.params}")
+
+    def check_channels(self, channels):
+        if self.source == 'file':
+            return
+        no_ramp = [ch for ch in channels if ch not in self.params]
+        no_bclr = [ch for ch in channels if self.bclr == 'fixed' and ch not in self.fixed_bclr]
+        if no_ramp:
+            print(f"Warning: no obs_error.ramp for channels {no_ramp}: no observations used, "
+                  "their coefficients stay at the prior")
+        if no_bclr:
+            print(f"Warning: no fixed_bclr for channels {no_bclr}: no observations used")
+
+    def compute(self, ctx):
+        g = self.groups
+        if self.source == 'file':
+            return ctx.read2d(g['err']).astype(np.float64)
+        cld = ca_from_file(ctx, self.method, self.bclr, self.clear_sky_group, self.fixed_bclr)
+        err = np.full(cld.shape, np.nan)
+        for ich, ch in enumerate(ctx.channels):
+            if ch in self.params:
+                err[:, ich] = ramp(cld[:, ich], self.params[ch])
+        return err
+
+
+# =========================================================
+# obsout reader
+# =========================================================
+# computed predictors: kind -> (func(ctx, **params) -> (nlocs, nchans), default name(params))
+COMPUTED_PREDICTORS = {}
+
+def register_predictor(kind, default_name):
+    def decorator(func):
+        COMPUTED_PREDICTORS[kind] = (func, default_name)
+        return func
+    return decorator
+
+def _ca_name(p):
+    method, bclr, _, _ = ca_settings(p, 'predictors[ca]')
+    power = int(p.get('power', 1))
+    return (f"ca_{method}" + ("_fixedBclr" if method == 'S26' and bclr == 'fixed' else "")
+            + (f"_order_{power}" if power != 1 else ""))
+
+@register_predictor('ca', _ca_name)
+def predictor_ca(ctx, method='O14', s26_bclr='clear_sky_hofx', clear_sky_group='ClearSkyHofX',
+                 fixed_bclr=None, power=1):
+    '''cloud effect CA [K] (same definition as obs_error.ca), to the power `power`'''
+    st = ca_settings(dict(method=method, s26_bclr=s26_bclr, clear_sky_group=clear_sky_group,
+                          fixed_bclr=fixed_bclr), 'predictors[ca]')
+    return ca_from_file(ctx, *st) ** int(power)
+
+def computed_text(kind, params):
+    if kind == 'ca':
+        st = ca_settings(params, 'predictors[ca]')
+        p = int(params.get('power', 1))
+        return ca_text(*st[:3]) + (f" ^ {p}" if p != 1 else "") + " [computed]"
+    return f"{kind}({params}) [computed]"
+
+def resolve_predictors(spec, fname):
+    '''[(coefficient name, source)] from the `predictors` list of the YAML; source is an
+       obsout variable (str) or a computed predictor (kind, params)'''
+    with h5py.File(fname, "r") as f:
+        if spec == 'all':
+            keys = [k for k in f.keys() if k.endswith('Predictor')]
+            print("Use all predictors in obsout files")
+            return [(k[:-len('Predictor')], k) for k in keys]
+        out = []
+        for item in spec:
+            if isinstance(item, dict) and 'compute' in item:
+                params = dict(item)
+                kind = str(params.pop('compute')).lower()
+                name = params.pop('name', None)
+                if kind not in COMPUTED_PREDICTORS:
+                    raise ValueError(f"Unknown computed predictor '{kind}'; available: "
+                                     f"{sorted(COMPUTED_PREDICTORS)}")
+                if kind == 'ca':
+                    ca_settings(params, f"predictors[{name or 'ca'}]")   # check early
+                if name is None:
+                    name = COMPUTED_PREDICTORS[kind][1](params)
+                out.append((str(name), (kind, params)))
+                continue
+            if isinstance(item, dict):
+                var, name = str(item['var']), item.get('name')
+            else:
+                var, name = str(item), None
+            if var not in f:
+                if var+'Predictor' in f:
+                    print(f"Note: {var} not in {fname}, use {var}Predictor")
+                    var = var+'Predictor'
+                else:
+                    raise ValueError(f"Predictor variable {var} not found in {fname}; *Predictor groups: "
+                                     f"{[k for k in f.keys() if k.endswith('Predictor')]}")
+            if name is None:
+                base = var.rstrip('/').split('/')[-1]
+                name = base[:-len('Predictor')] if base.endswith('Predictor') and base != 'Predictor' else base
+            out.append((str(name), var))
+    names = [n for n, _ in out]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        raise ValueError(f"Predictor names {dup} appear more than once; set `name` for them")
+    print("Use user-defined predictors")
+    return out
+
+
+# =========================================================
+class ObsoutReader():
+    '''Reads the obsout files one at a time and keeps, per channel, only the sums the
+       solution needs (memory does not grow with the number of files or observations):
+         H   = sum P R^-1 P^T     g   = sum P R^-1 d                 (normal equations)
+         sP  = sum P   sPP = sum P P^T   sPd = sum P d   sd = sum d   sdd = sum d^2
+         serr = sum err,  n                                         (statistics)
+       P = predictors (npred, nobs), d = O - B without bias correction, R = diag(err^2)'''
+
+    def __init__(self, fname, groups, predictors, criteria, obs_error):
+        self.groups    = groups
+        self.criteria  = criteria
+        self.obs_error = obs_error
+        # extract predictor and channel information from the first file
+        with h5py.File(fname, "r") as f:
+            self.channels = [int(ch) for ch in f['Channel'][:]]
+        pairs = resolve_predictors(predictors, fname)
+        self.predictorNames = [n for n, _ in pairs]
+        # coefficient name -> value key: the obsout variable, or "__computed__<name>"
+        self.predictorVars  = {}
+        self.computed       = {}                   # value key -> (kind, params)
+        for n, src in pairs:
+            if isinstance(src, tuple):
+                key = f"__computed__{n}"
+                self.computed[key] = src
+                self.predictorVars[n] = key
+                print(f"  {n:35s} <- {computed_text(*src)}")
+            else:
+                self.predictorVars[n] = src
+                print(f"  {n:35s} <- {src}")
+        print(obs_error.describe())
+        obs_error.check_channels(self.channels)
+        self.file_keys = list(dict.fromkeys([v for v in self.predictorVars.values()
+                                             if v not in self.computed] +
+                                            [groups['obs'], groups['hofx'], groups['bias']]))
+        npred = len(self.predictorNames)
+        self.acc = [dict(n=0, H=np.zeros((npred, npred)), g=np.zeros(npred),
+                         sP=np.zeros(npred), sPP=np.zeros((npred, npred)), sPd=np.zeros(npred),
+                         sd=0.0, sdd=0.0, serr=0.0) for _ in self.channels]
+        self.lapse_shift = None                     # set by update_tlapmean
+        self.monitor = []                           # set by set_monitor
+        self.monitor_rows = []                      # (cycle, predictor, channel, n, mean, std)
+
+    def set_monitor(self, names):
+        '''monitor_predictors: per-file mean / std of these predictors over the selected
+           observations ('all': every predictor except constant)'''
+        if names in (None, '', [], False):
+            return
+        if isinstance(names, str) and names.lower() == 'all':
+            names = [p for p in self.predictorNames if p != 'constant']
+        names = [str(n) for n in ([names] if isinstance(names, str) else names)]
+        unknown = [n for n in names if n not in self.predictorNames]
+        if unknown:
+            raise ValueError(f"monitor_predictors {unknown} are not predictor names; "
+                             f"names: {self.predictorNames}")
+        self.monitor = names
+        print(f"Monitor predictors (mean / std over the selected observations): {names}")
+
+    def _monitor_line(self, label, stats):
+        '''print and keep {(name, ch): (n, mean, std)} of one file (or all files)'''
+        for name in self.monitor:
+            parts = []
+            for ch in self.channels:
+                if (name, ch) in stats:
+                    n, m, sd = stats[(name, ch)]
+                    parts.append(f"ch{ch} {m:.4g} / {sd:.4g}")
+                    self.monitor_rows.append((label, name, ch, n, m, sd))
+            print(f"    {name:30s} mean / std: " + ("  ".join(parts) if parts else "no selected obs"),
+                  flush=True)
+
+    def monitor_summary(self):
+        '''mean / std of the monitored predictors over all files (from the sums)'''
+        if not self.monitor:
+            return
+        print("Monitor predictors, all files:")
+        stats = {}
+        for ich, a in enumerate(self.acc):
+            if a['n'] == 0:
+                continue
+            for name in self.monitor:
+                i = self.predictorNames.index(name)
+                m = a['sP'][i]/a['n']
+                stats[(name, self.channels[ich])] = (a['n'], m,
+                                                     np.sqrt(max(a['sPP'][i, i]/a['n'] - m*m, 0.0)))
+        self._monitor_line('all', stats)
+
+    def save_monitor(self, outname):
+        with open(outname, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(['cycle', 'predictor', 'channel', 'n', 'mean', 'std'])
+            writer.writerows(self.monitor_rows)
+        print("Saved predictor statistics to", outname)
+
+    def _select(self, fname, f):
+        '''(values {key: (nlocs, nchans)}, err, mask) of one open obsout file'''
+        channels = [int(ch) for ch in f['Channel'][:]]
+        if channels != self.channels:
+            raise ValueError(f"Channels in {fname} differ from the first obsout file")
+        ctx  = FileContext(f, self.groups, channels)
+        # Rinv = 1/err**2 needs a positive, finite error (also drops fill values)
+        err  = self.obs_error.compute(ctx)
+        mask = np.isfinite(err) & (err > 0)
+        for name, params in self.criteria:
+            sel = np.asarray(CRITERIA[name](ctx, **params), dtype=bool)
+            if sel.ndim == 1:
+                sel = sel[:, None]
+            mask &= sel
+        values = {key: ctx.read2d(key).astype(np.float64) for key in self.file_keys}
+        for v in values.values():
+            # O, hofx, bias and file predictors: drop fill values (float fill -3.4e38)
+            mask &= np.isfinite(v) & (np.abs(v) < FILL_ABS_MAX)
+        for key, (kind, params) in self.computed.items():
+            v = np.asarray(COMPUTED_PREDICTORS[kind][0](ctx, **params), np.float64)
+            values[key] = np.broadcast_to(v[:, None], err.shape) if v.ndim == 1 else v
+            # e.g. no ClearSkyHofX / fixed_bclr for the point: not used
+            mask &= np.isfinite(values[key])
+        return values, err, mask
+
+    def _predictors(self, values, sel, ich):
+        '''(npred, nsel) predictor matrix of channel ich, with the tlapmean update applied'''
+        rows = []
+        for p in self.predictorNames:
+            x = values[self.predictorVars[p]][sel, ich]
+            if self.lapse_shift is not None and p in ('lapseRate', 'lapseRate_order_2'):
+                t = values[self.predictorVars['lapseRate']][sel, ich] + self.lapse_shift[ich]
+                x = t if p == 'lapseRate' else t**2
+            rows.append(x)
+        return np.vstack(rows) if rows else np.zeros((0, int(sel.sum())))
+
+    def add_file(self, fname, label=None):
+        g = self.groups
+        mstats = {}
+        t0 = time.time()
+        with h5py.File(fname, "r") as f:
+            values, err, mask = self._select(fname, f)
+        t1 = time.time()
+        for ich, a in enumerate(self.acc):
+            sel = mask[:, ich]
+            if not sel.any():
+                continue
+            P = self._predictors(values, sel, ich)
+            d = values[g['obs']][sel, ich] - values[g['hofx']][sel, ich] + values[g['bias']][sel, ich]
+            e = err[sel, ich]
+            PR = P / e**2
+            a['n']    += d.size
+            a['H']    += PR @ P.T
+            a['g']    += PR @ d
+            a['sP']   += P.sum(axis=1)
+            a['sPP']  += P @ P.T
+            a['sPd']  += P @ d
+            a['sd']   += d.sum()
+            a['sdd']  += d @ d
+            a['serr'] += e.sum()
+            for name in self.monitor:
+                x = P[self.predictorNames.index(name)]
+                mstats[(name, self.channels[ich])] = (x.size, x.mean(), x.std())
+        self.nfile = getattr(self, 'nfile', 0) + 1
+        print(f"[{time.strftime('%H:%M:%S')}] file {self.nfile}: read {t1 - t0:.1f} s, "
+              f"sums {time.time() - t1:.1f} s, kept {int(mask.sum())} of {mask.size} "
+              f"(location x channel): {fname}", flush=True)
+        if self.monitor:
+            self._monitor_line(label or fname, mstats)
+
+    def update_tlapmean(self, fnames, tlapmean_input, tlapmean_output, instrument):
+        # the lapseRate predictor in obsout is (tlapse - tlapmean_input): restore tlapse,
+        # re-center it on the mean of the selected samples, and write the new tlapmean.
+        # A first pass over the files (lapseRate only); call before add_file.
+        if 'lapseRate' not in self.predictorNames:
+            print("Warning: lapseRate not in predictors, tlapmean not updated.")
+            return
+        key = self.predictorVars['lapseRate']
+        tmean_in = np.zeros(len(self.channels))
+        if tlapmean_input and os.path.exists(tlapmean_input):
+            with open(tlapmean_input, "r") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) < 3:
+                        continue
+                    channel = int(parts[1])
+                    if channel in self.channels:
+                        tmean_in[self.channels.index(channel)] = float(parts[2])
+        else:
+            print(f"Warning: tlapmean input {tlapmean_input} not exist, assume zero tlapmean.")
+        s, n = np.zeros(len(self.channels)), np.zeros(len(self.channels))
+        for i, fname in enumerate(fnames):
+            t0 = time.time()
+            with h5py.File(fname, "r") as f:
+                values, _, mask = self._select(fname, f)
+            print(f"[{time.strftime('%H:%M:%S')}] tlapmean pass, file {i + 1}: read "
+                  f"{time.time() - t0:.1f} s: {fname}", flush=True)
+            s += np.where(mask, values[key], 0.0).sum(axis=0)
+            n += mask.sum(axis=0)
+        # no observation to recompute tlapmean, keep 0
+        tmean = np.where(n > 0, tmean_in + s/np.maximum(n, 1), 0.0)
+        self.lapse_shift = tmean_in - tmean         # new lapseRate = file value + shift
+        os.makedirs(os.path.dirname(os.path.abspath(tlapmean_output)), exist_ok=True)
+        with open(tlapmean_output, "w") as f:
+            for ich, ch in enumerate(self.channels):
+                f.write(f"{instrument} {ch} {tmean[ich]:.6E}\n")
+        print("Updated tlapmean to", tlapmean_output)
+
+
+# =========================================================
+# satbias file I/O
+# =========================================================
+class SatbiasIO():
+    def __init__(self, predictorNames, channels, prior_variance):
+        self.predictorNames = predictorNames
+        self.channels       = channels
+        self.prior_variance = prior_variance
+        self.num_obs_used   = np.zeros(len(channels))
+        # beta_dict / err_dict: {'predname': array of nChannels}
+        self.beta_dict = {}
+        self.err_dict  = {}
+        for key in predictorNames:
+            self._init_key(key)
+
+    def _prior_variance(self, key):
+        if isinstance(self.prior_variance, dict):
+            return float(self.prior_variance.get(key, self.prior_variance.get('default', DEFAULT_PRIOR_VARIANCE)))
+        return float(self.prior_variance)
+
+    def _init_key(self, key):
+        nch = len(self.channels)
+        self.beta_dict[key] = np.zeros(nch, dtype=np.float64)
+        self.err_dict[key]  = self._prior_variance(key)*np.ones(nch, dtype=np.float64)
+
+    def read(self, fname, inflation_factor):
+        # coefficients of predictors not solved here are carried over to the output unchanged
+        with h5py.File(fname, "r") as hdf5:
+            file_channels = [int(ch) for ch in hdf5['Channel'][:]]
+            index = [file_channels.index(ch) if ch in file_channels else None for ch in self.channels]
+            missing_ch = [ch for ch, j in zip(self.channels, index) if j is None]
+            if missing_ch:
+                print(f"Warning: channels {missing_ch} not in {fname}, use prior for them")
+            for groupname, store, factor in (('BiasCoefficients',      self.beta_dict, 1.0),
+                                             ('BiasCoefficientErrors', self.err_dict,  inflation_factor)):
+                group = hdf5[groupname]
+                for key in group.keys():
+                    if key not in self.beta_dict:
+                        self._init_key(key)
+                    values = group[key][0, :]  #(1,nch)
+                    for ich, j in enumerate(index):
+                        if j is not None:
+                            store[key][ich] = factor*values[j]
+            missing = [p for p in self.predictorNames if p not in hdf5['BiasCoefficients']]
+            if missing:
+                print(f"Warning: predictors {missing} not in {fname}, use prior for them")
+        print("Read initial satbias from", fname)
+
+    def getBeta(self, ich):
+        return np.array([self.beta_dict[key][ich] for key in self.predictorNames])
+
+    def getCov(self, ich):
+        return np.diag([self.err_dict[key][ich] for key in self.predictorNames])
+
+    def set(self, ich, beta, variance, num_obs_used):
+        for i, key in enumerate(self.predictorNames):
+            self.beta_dict[key][ich] = beta[i]
+            self.err_dict[key][ich]  = variance[i]
+        self.num_obs_used[ich] = num_obs_used
+
+    def _addLabel_to_hdf5Varialbe(self, f, varname, data_dim1, data_dim2):
+        h5var = f[varname]
+        h5var.dims[0].attach_scale(data_dim1)
+        h5var.dims[1].attach_scale(data_dim2)
+
+    def save(self, outname):
+        n_Records = 1
+        shape     = (n_Records, len(self.channels))
+        with h5py.File(outname, "w") as f:
+            # Set global attributes
+            f.attrs["_ioda_layout"] = "ObsGroup"
+            f.attrs["_ioda_layout_version"] = 0
+            # Create root-level datasets
+            var_channel = f.create_dataset("Channel", data=np.array(self.channels),    dtype=np.int32)
+            var_record  = f.create_dataset("Record",  data=np.array(range(n_Records)), dtype=np.int32)
+            # write Number of Observation Used
+            f.create_dataset("numberObservationsUsed", data=self.num_obs_used.reshape(shape), dtype=np.int32)
+            self._addLabel_to_hdf5Varialbe(f, 'numberObservationsUsed', var_record, var_channel)
+            # write for each predictor
+            group_beta = f.create_group("BiasCoefficients")
+            group_err  = f.create_group("BiasCoefficientErrors")
+            for key in self.beta_dict.keys():
+                group_beta.create_dataset(key, data=self.beta_dict[key].reshape(shape), dtype=np.float32)
+                group_err.create_dataset(key,  data=self.err_dict[key].reshape(shape),  dtype=np.float32)
+                self._addLabel_to_hdf5Varialbe(f, 'BiasCoefficients/'+key,      var_record, var_channel)
+                self._addLabel_to_hdf5Varialbe(f, 'BiasCoefficientErrors/'+key, var_record, var_channel)
+        print("Updated satbias to", outname)
+
+
+# =========================================================
+# solver
+# =========================================================
+class MPAS_JEDI_BiasCorrection():
+    def __init__(self, obsout_reader, satbias_io):
+        self.obsout_reader = obsout_reader
+        self.satbias_io    = satbias_io
+        self.channels      = obsout_reader.channels
+        self.predNames     = obsout_reader.predictorNames
+        self.results       = []
+
+    def solve_beta(self, ich):
+        # hessian: [B^-1 + P @ R^-1 @ P^T]
+        # beta =   [B^-1 + P @ R^-1 @ P^T]^-1 [B^-1@beta0 + P @ R^-1 @ Yd]
+        a      = self.obsout_reader.acc[ich]
+        n      = a['n']
+        beta0  = self.satbias_io.getBeta(ich)
+        # B is diagonal: invert element-wise, since pinv drops small variances next to 1e20 ones
+        Binv   = np.diag(1.0/np.diag(self.satbias_io.getCov(ich)))
+        A      = np.linalg.pinv(Binv + a['H'])
+        beta   = A @ (Binv @ beta0 + a['g'])
+        self.satbias_io.set(ich, beta, np.diag(A), n)
+
+        # statistics of d and of d - P^T beta from the sums (no per-observation data kept)
+        div  = (lambda x: float(x)/n) if n > 0 else (lambda x: np.nan)
+        sdd_after = a['sdd'] - 2.0*beta @ a['sPd'] + beta @ a['sPP'] @ beta
+        return {
+            'channel':          self.channels[ich],
+            'obs_num':          n,
+            'omb_mean_before':  div(a['sd']),
+            'omb_rms_before':   np.sqrt(div(a['sdd'])),
+            'omb_mean_after':   div(a['sd'] - beta @ a['sP']),
+            'omb_rms_after':    np.sqrt(max(div(sdd_after), 0.0)) if n > 0 else np.nan,
+            'bias_total':       div(beta @ a['sP']),
+            'obs_error_mean':   div(a['serr']),
+            'bias_components':  [div(a['sP'][i]*beta[i]) for i in range(len(self.predNames))],
+            'beta':             beta,
+            'beta_variance':    np.diag(A),
+        }
+
+    def update(self):
+        self.results = [self.solve_beta(ich) for ich in range(len(self.channels))]
+        for r in self.results:
+            self.print_result(r)
+
+    def print_result(self, r):
+        string = "UPDATE: ch%d " % r['channel']
+        if r['obs_num'] > 0:
+            string += " nobs= %d " % r['obs_num']
+            string += " RMS(omb)= %.2f -> %.2f " % (r['omb_rms_before'], r['omb_rms_after'])
+            string += " MEAN(omb)= %8.4f -> %8.4f " % (r['omb_mean_before'], r['omb_mean_after'])
+            string += " err= %.2f " % r['obs_error_mean']
+            string += " obsbias= %.2f [" % r['bias_total']
+            string += "".join(" %.2f " % b for b in r['bias_components'])
+            string += "]"
+        else:
+            string += " no valid observations"
+        print(string)
+
+    def save(self, outname):
+        self.satbias_io.save(outname)
+
+    def save_csv(self, outname):
+        header = ['channel', 'obs_num', 'omb_mean_before', 'omb_rms_before',
+                  'omb_mean_after', 'omb_rms_after', 'bias_total', 'obs_error_mean'] + \
+                 ['bias_'+p          for p in self.predNames] + \
+                 ['beta_'+p          for p in self.predNames] + \
+                 ['beta_variance_'+p for p in self.predNames]
+        with open(outname, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(header)
+            for r in self.results:
+                writer.writerow([r[key] for key in header[:8]] + list(r['bias_components']) +
+                                list(r['beta']) + list(r['beta_variance']))
+        print("Saved csv to", outname)
+
+
+# =========================================================
+# driver
+# =========================================================
+def _none_if_null(value):
+    if isinstance(value, str) and value.strip().lower() in ('', 'null', 'none'):
+        return None
+    return value
+
+def load_config(fname):
+    with open(fname, "r") as f:
+        cfg = yaml.safe_load(f)
+    for key in ['expname_tag', 'path_template', 'experiment', 'instruments', 'predictors',
+                'satbias_output']:
+        if key not in cfg:
+            hint = (" (obsout.dir / subdir / filename / start / end were replaced by root, "
+                    "path_template, experiment and cycles, as in plot_omb_binned.yaml)"
+                    if key in ('path_template', 'experiment') else "")
+            raise KeyError(f"'{key}' is required in {fname}{hint}")
+    obs = cfg.get('obsout') or {}
+    for old in ('dir', 'subdir', 'filename', 'start', 'end'):
+        if old in obs:
+            raise KeyError(f"obsout.{old} is no longer used: set root / path_template / "
+                           f"experiment / cycles instead (see mpas_jedi_satbias_offline.yaml)")
+    obs.setdefault('type', 'hofx')
+    cfg['obsout'] = obs
+    if isinstance(cfg['experiment'], dict):
+        cfg['experiment'] = cfg['experiment']['name']
+    if obs['type'] not in DEFAULT_GROUPS:
+        raise ValueError(f"obsout.type must be one of {list(DEFAULT_GROUPS)}")
+    groups = dict(DEFAULT_GROUPS[obs['type']])
+    groups.update(cfg.get('groups') or {})
+    cfg['groups'] = groups
+    if isinstance(cfg['instruments'], str):
+        cfg['instruments'] = [cfg['instruments']]
+    cfg['satbias_input']       = _none_if_null(cfg.get('satbias_input'))
+    cfg['prior_variance']      = cfg.get('prior_variance', DEFAULT_PRIOR_VARIANCE)
+    cfg['prior_err_inflation'] = float(cfg.get('prior_err_inflation', 1.0))
+    cfg['criteria'] = build_criteria(cfg.get('data_selection', ['qc_pass']))
+    cfg['obs_error_model'] = ObsErrorModel(cfg.get('obs_error'), groups)
+    return cfg
+
+def build_cycles(spec):
+    # {start, end, interval_hours} or a list of YYYYMMDDHH (as in plot_omb_binned)
+    if isinstance(spec, (list, tuple)):
+        return [str(c) for c in spec]
+    t0 = datetime.strptime(str(spec["start"]), "%Y%m%d%H")
+    t1 = datetime.strptime(str(spec["end"]), "%Y%m%d%H")
+    dt = timedelta(hours=int(spec.get("interval_hours", 6)))
+    out, t = [], t0
+    while t <= t1:
+        out.append(t.strftime("%Y%m%d%H"))
+        t += dt
+    return out
+
+def obsout_path(cfg, fmt, cycle):
+    return cfg['path_template'].format(root=cfg.get('root', ''), experiment=cfg['experiment'],
+                                       cycle=cycle, lead=cfg.get('lead', 0),
+                                       **dict(cfg.get('templates') or {}), **fmt)
+
+def find_obsout_files(cfg, fmt):
+    # the obsout file of every cycle; without `cycles`, every YYYYMMDDHH found on disk
+    if cfg.get('cycles') is None:
+        marker = '@@CYCLE@@'
+        tmpl = obsout_path(cfg, fmt, marker)
+        head, tail = tmpl.split(marker, 1)
+        rx = re.compile(re.escape(head) + r'(\d{10})' + re.escape(tail).replace(re.escape(marker), r'\1'))
+        found = glob.glob(glob.escape(head) + '[0-9]' * 10 + glob.escape(tail).replace(marker, '[0-9]' * 10))
+        cycles = sorted({m.group(1) for m in map(rx.fullmatch, found) if m})
+        print(f"cycles: not set, {len(cycles)} found on disk"
+              + (f" ({cycles[0]} - {cycles[-1]})" if cycles else ""))
+    else:
+        cycles = build_cycles(cfg['cycles'])
+    fnames, missing, used = [], [], []
+    for c in cycles:
+        fname = obsout_path(cfg, fmt, c)
+        if os.path.exists(fname):
+            fnames.append(fname)
+            used.append(c)
+        elif cfg.get('skip_missing', True):
+            missing.append(c)
+        else:
+            raise FileNotFoundError(fname)
+    print(f"Found {len(fnames)} obsout files for {len(cycles)} cycles")
+    if missing:
+        print(f"Warning: no obsout file at {' '.join(missing)}")
+    return fnames, used
+
+def run_instrument(cfg, instrument):
+    print("=================================")
+    print(instrument)
+    fmt = dict(expname_tag=cfg['expname_tag'], instrument=instrument, type=cfg['obsout']['type'])
+    out = cfg['satbias_output']
+    output_dir = out['dir'].format(**fmt)
+    fmt['output_dir'] = output_dir
+    os.makedirs(output_dir, exist_ok=True)
+
+    obsout_fnames, obsout_cycles = find_obsout_files(cfg, fmt)
+    if not obsout_fnames:
+        print(f"Warning: no obsout files for {instrument}, skipped")
+        return
+    obsout = ObsoutReader(obsout_fnames[0], cfg['groups'], cfg['predictors'], cfg['criteria'],
+                          cfg['obs_error_model'])
+    obsout.set_monitor(cfg.get('monitor_predictors'))
+    tlapmean = cfg.get('tlapmean') or {}
+    if tlapmean.get('update', False):
+        tlapmean_input = _none_if_null(tlapmean.get('input'))
+        obsout.update_tlapmean(obsout_fnames,
+                               tlapmean_input.format(**fmt) if tlapmean_input else None,
+                               tlapmean['output'].format(**fmt), instrument)
+    for fname, cycle in zip(obsout_fnames, obsout_cycles):
+        obsout.add_file(fname, cycle)
+    obsout.monitor_summary()
+    if obsout.monitor:
+        mname = _none_if_null(out.get('predictor_stats', 'predictor_stats_{instrument}.csv'))
+        if mname:
+            obsout.save_monitor(os.path.join(output_dir, mname.format(**fmt)))
+
+    satbias = SatbiasIO(obsout.predictorNames, obsout.channels, cfg['prior_variance'])
+    if cfg['satbias_input'] is None:
+        print("satbias_input is null, start from zero beta with prior_variance", cfg['prior_variance'])
+    else:
+        satbias_input = cfg['satbias_input'].format(**fmt)
+        if os.path.exists(satbias_input):
+            satbias.read(satbias_input, cfg['prior_err_inflation'])
+        else:
+            print(f"Warning: {satbias_input} not exist, start from zero beta with prior_variance",
+                  cfg['prior_variance'])
+
+    bc = MPAS_JEDI_BiasCorrection(obsout, satbias)
+    bc.update()
+    bc.save(os.path.join(output_dir, out.get('h5', 'satbias_{instrument}.h5').format(**fmt)))
+    csv_name = _none_if_null(out.get('csv'))
+    if csv_name:
+        bc.save_csv(os.path.join(output_dir, csv_name.format(**fmt)))
+
+if __name__ == "__main__":
+    # print each line at once, also when the output goes to a file, a pipe or a batch log
+    sys.stdout.reconfigure(line_buffering=True)
+    if len(sys.argv) != 2:
+        print("Usage: python %s config.yaml" % sys.argv[0])
+        sys.exit(0)
+    cfg = load_config(sys.argv[1])
+    print("expname_tag:", cfg['expname_tag'])
+    print("experiment:", cfg['experiment'])
+    print("groups:", cfg['groups'])
+    print("data_selection:", cfg['criteria'])
+    for instrument in cfg['instruments']:
+        run_instrument(cfg, instrument)

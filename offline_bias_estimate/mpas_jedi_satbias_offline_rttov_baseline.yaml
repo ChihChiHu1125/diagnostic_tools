@@ -1,0 +1,167 @@
+# Config for mpas_jedi_satbias_offline.py
+#   python mpas_jedi_satbias_offline.py mpas_jedi_satbias_offline.yaml
+#
+# Templates in satbias_output / tlapmean paths: {expname_tag} {instrument} {type},
+# and {output_dir} (= satbias_output.dir, after formatting)
+
+expname_tag: rttov_baseline_caH16_constant_thickness_cloud_consistent
+
+instruments: [ahi-cld_himawari9]
+
+# ---------------------------------------------------------------------------
+# Data location (same layout as plot_omb_binned.yaml)
+#   Placeholders in path_template: {root} {experiment} {cycle}=YYYYMMDDHH {lead}
+#   {instrument} {type} (= obsout.type) {expname_tag}, and any key under `templates`
+# ---------------------------------------------------------------------------
+root: /home/project/17001770/weather_department/dae/hucc/regional_mpasjedi
+path_template: "{root}/{experiment}/Verification/fc/mean/{cycle}/0hr/dbOut/obsout_{type}_{instrument}.h5"
+lead: 0
+# templates: {member: mean}       # extra placeholders, e.g. {member} in path_template
+
+experiment: hucc_hofx_forecast_H-rttov-baranQiQs_3km_for_baseline   # one
+                                   # experiment -> one set of coefficients
+
+# cycles: left out -> every YYYYMMDDHH found on disk for path_template (selected times)
+cycles:
+  start: 2024091615
+  end: 2024092612
+  interval_hours: 3
+# cycles: [2024091700, 2024091706, 2024091712]
+
+skip_missing: true                 # false: stop at the first cycle without an obsout file
+
+obsout:
+  type: hofx                       # hofx | da; {type} in path_template and the default group names
+
+# optional; defaults follow obsout.type
+#   hofx: EffectiveQC  / ObsValue / hofx  / ObsBias  / EffectiveError
+#   da:   EffectiveQC0 / ObsValue / hofx0 / ObsBias0 / EffectiveError0
+groups:
+  qc:   EffectiveQC
+  obs:  ObsValue
+  hofx: hofx
+  bias: ObsBias
+  err:  EffectiveError
+
+# Predictors, two kinds, mixed freely in one list ("all" = every *Predictor group in the file):
+# (1) read from the obsout file, by full variable name (a group, e.g. constantPredictor, or a
+#     path such as MetaData/sensorZenithAngle)
+#   - constantPredictor                          coefficient name in satbias = name without
+#                                                "Predictor" (here: constant)
+#   - {var: MetaData/sensorZenithAngle, name: sensorZenithAngle}   set the coefficient name
+#   (a name without "Predictor" that is not in the file falls back to <name>Predictor)
+# (2) computed from file variables: {compute: <kind>, name: <coefficient name>, ...}
+#   compute: ca   cloud effect CA [K], same definition as obs_error.ca / plot_omb_binned
+#                 (B = hofx - bias, O and Bclr all without bias correction):
+#                   method: O14 | H16 | S26       (default O14)
+#                   s26_bclr: clear_sky_hofx | fixed   (S26 only; O14 always clear_sky_group,
+#                                                  H16 always fixed_bclr)
+#                   clear_sky_group: ClearSkyHofX
+#                   fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}   (default)
+#                   power: 1                      CA^power (2, 3 for higher orders)
+#                 default name: ca_<method>[_fixedBclr][_order_<power>]
+#   - {compute: ca, method: S26}                                 -> ca_S26
+#   - {compute: ca, method: S26, s26_bclr: fixed, power: 2}      -> ca_S26_fixedBclr_order_2
+#   Observations with no valid value (e.g. missing ClearSkyHofX) are not used.
+#   NOTE: UFO does not know computed predictors: their coefficients are for offline use
+#   (e.g. a bias source in plot_omb_binned), not for a JEDI satbias input as they are.
+# predictor list 0: [constantPredictor, lapseRatePredictor, lapseRate_order_2Predictor,
+#                    reciprocalCosineZenithAnglePredictor, sineOfLatitudePredictor,
+#                    symmetricCloudImpactIRPredictor, symmetricCloudImpactIR_order_2Predictor,
+#                    symmetricCloudImpactIR_order_3Predictor]
+predictors:
+  - constantPredictor
+  - thickness_200_50hPaPredictor
+  - thickness_850_300hPaPredictor
+ #- symmetricCloudImpactIRPredictor
+ #- symmetricCloudImpactIR_order_2Predictor
+ #- symmetricCloudImpactIR_order_3Predictor
+
+# Print, per obsout file and channel, the mean / std of these predictors over the
+# observations used (after data_selection), plus over all files at the end; also
+# written to satbias_output.predictor_stats. Names as the coefficient names above
+# (e.g. thickness_200_50hPa for thickness_200_50hPaPredictor), or all (every
+# predictor except constant); null = off. A normalized predictor such as
+# thickness should be close to mean 0 / std 1 if its mean / std settings are right.
+monitor_predictors: [thickness_200_50hPa, thickness_850_300hPa]
+
+# Observation error for R = diag(err^2)
+#   source: file -> obsout error group (groups.err, e.g. EffectiveError)
+#           ramp -> piecewise-linear in the cloud effect CA, parameters per channel below
+#                   (err0 for CA <= x0, err1 for CA >= x1, linear in between; same as
+#                    plot_omb_binned / UFO ObsErrorModelRamp). Channels without
+#                    parameters are not used.
+#   ca.method (B = hofx - bias, O and Bclr all without bias correction):
+#     O14 -> [max(Bclr - B, 0) + max(Bclr - O, 0)]/2, Bclr = clear_sky_group
+#     H16 -> same mean form, Bclr = fixed_bclr[channel]
+#     S26 -> max(max(Bclr - B, 0), max(Bclr - O, 0)), Bclr from s26_bclr: clear_sky_hofx | fixed
+obs_error:
+  source: ramp
+  ca:
+    method: H16
+    s26_bclr: clear_sky_hofx   # only for method S26 (O14 always ClearSkyHofX, H16 always fixed):
+                               #   clear_sky_hofx -> Bclr = clear-sky BT from the obsout (clear_sky_group)
+                               #   fixed          -> Bclr = fixed_bclr[channel]
+    clear_sky_group: ClearSkyHofX
+    fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}
+  ramp:
+    8:  {x0: 0.5, x1: 12.5, err0: 1.90, err1: 13.9}
+    9:  {x0: 0.5, x1: 19.5, err0: 2.00, err1: 18.3}
+    10: {x0: 0.5, x1: 26.5, err0: 1.80, err1: 22.3}
+    13: {x0: 0.5, x1: 36.5, err0: 3.80, err1: 38.4}
+
+# initial satbias (beta0 and its error variance); null = start from zero beta with prior_variance
+satbias_input: null
+# satbias_input: /path/to/satbias_{instrument}.h5
+
+# prior error variance of beta, only used when satbias_input is null (or the file does not exist),
+# and for predictors/channels missing in satbias_input.
+# scalar for all predictors, or per predictor with an optional default:
+#   prior_variance: {default: 1.0e+20, constant: 1.0, lapseRate: 0.01}
+prior_variance: 1.0e+20
+
+# inflation applied to BiasCoefficientErrors read from satbias_input
+prior_err_inflation: 1.0
+
+satbias_output:
+  dir: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/{expname_tag}/
+  h5:  satbias_{instrument}.h5
+  csv: satbias_{instrument}.csv             # null = no csv
+  predictor_stats: predictor_stats_{instrument}.csv   # monitor_predictors; null = no file
+
+# applied in order and combined with AND; observations with err <= 0 or non-finite are always dropped
+#   qc_pass                                   QC flag == 0
+#   cloud_consistent   threshold, method, clear_sky_group, fixed_bclr, require_clear_warmest
+#                        |max(Bclr - O, 0) - max(Bclr - B, 0)| < threshold
+#                        (+ Bclr >= max(O, B) if require_clear_warmest, default true)
+#   only_clear_clear   threshold, method, clear_sky_group, fixed_bclr
+#                        |O - Bclr| < threshold and |B - Bclr| < threshold
+#   variable_range     var, min, max          e.g. {name: variable_range, var: MetaData/sensorZenithAngle, max: 60}
+#   variable_in        var, values            e.g. {name: variable_in, var: MetaData/cloudType, values: [6]}
+# cloud criteria (independent of obs_error.ca); O, B = hofx - ObsBias are without BC:
+#   threshold        K; one value for all channels, or {channel: K} (channels not listed: no observations)
+#   method           O14: Bclr from the obsout group clear_sky_group
+#                         (default clearBkgBrightnessTemperaturePredictor; ClearSkyHofX also works)
+#                    H16: Bclr = fixed_bclr {channel: K}
+#                         (default {8: 234, 9: 246, 10: 258.8, 13: 292}; channels not listed: no observations)
+#                    S26 is not allowed: these criteria need the observed and model clouds apart
+#   observations with missing O, B or Bclr are not selected
+# new criteria: see register_criterion in mpas_jedi_satbias_offline.py
+data_selection:
+  - name: qc_pass
+  - name: cloud_consistent
+    #method: O14
+    #clear_sky_group: clearBkgBrightnessTemperaturePredictor
+    method: H16
+    fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}
+    threshold: {8: 5.0, 9: 5.0, 10: 5.0, 13: 5.0}
+ #- name: only_clear_clear
+ #   method: H16
+ #   fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}
+ #   threshold: {8: 2.00, 9: 2.00, 10: 2.00, 13: 2.00}
+
+# recompute the lapse rate mean from the selected samples (the obsout lapseRate is tlapse - input mean)
+tlapmean:
+  update: false
+  input:  null
+  output: '{output_dir}/{instrument}_tlapmean.txt'
