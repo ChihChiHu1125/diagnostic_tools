@@ -40,6 +40,7 @@ import glob
 import os
 import re
 import sys
+import time
 from datetime import datetime, timedelta
 
 import h5py
@@ -407,8 +408,10 @@ class ObsoutReader():
 
     def add_file(self, fname):
         g = self.groups
+        t0 = time.time()
         with h5py.File(fname, "r") as f:
             values, err, mask = self._select(fname, f)
+        t1 = time.time()
         for ich, a in enumerate(self.acc):
             sel = mask[:, ich]
             if not sel.any():
@@ -426,7 +429,10 @@ class ObsoutReader():
             a['sd']   += d.sum()
             a['sdd']  += d @ d
             a['serr'] += e.sum()
-        print(f"read {fname}: kept {int(mask.sum())} of {mask.size} (location x channel)")
+        self.nfile = getattr(self, 'nfile', 0) + 1
+        print(f"[{time.strftime('%H:%M:%S')}] file {self.nfile}: read {t1 - t0:.1f} s, "
+              f"sums {time.time() - t1:.1f} s, kept {int(mask.sum())} of {mask.size} "
+              f"(location x channel): {fname}", flush=True)
 
     def update_tlapmean(self, fnames, tlapmean_input, tlapmean_output, instrument):
         # the lapseRate predictor in obsout is (tlapse - tlapmean_input): restore tlapse,
@@ -449,9 +455,12 @@ class ObsoutReader():
         else:
             print(f"Warning: tlapmean input {tlapmean_input} not exist, assume zero tlapmean.")
         s, n = np.zeros(len(self.channels)), np.zeros(len(self.channels))
-        for fname in fnames:
+        for i, fname in enumerate(fnames):
+            t0 = time.time()
             with h5py.File(fname, "r") as f:
                 values, _, mask = self._select(fname, f)
+            print(f"[{time.strftime('%H:%M:%S')}] tlapmean pass, file {i + 1}: read "
+                  f"{time.time() - t0:.1f} s: {fname}", flush=True)
             s += np.where(mask, values[key], 0.0).sum(axis=0)
             n += mask.sum(axis=0)
         # no observation to recompute tlapmean, keep 0
@@ -759,6 +768,8 @@ def run_instrument(cfg, instrument):
         bc.save_csv(os.path.join(output_dir, csv_name.format(**fmt)))
 
 if __name__ == "__main__":
+    # print each line at once, also when the output goes to a file, a pipe or a batch log
+    sys.stdout.reconfigure(line_buffering=True)
     if len(sys.argv) != 2:
         print("Usage: python %s config.yaml" % sys.argv[0])
         sys.exit(0)
