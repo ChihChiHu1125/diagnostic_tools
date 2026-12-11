@@ -6,7 +6,7 @@
 
 # a 10-day cycle run, only assimilating conventional obs, and run Hofx at selected cycles
 # predlist1, dataSelCri = cloud_consistent 5.0K
-expname_tag: rttov_baseline_caH16_constant_nobiasqc
+expname_tag: rttov_baseline_caH16_constant_onlyclear
 
 instruments: [ahi-cld_himawari9]
 
@@ -144,10 +144,10 @@ data_selection:
  #  method: O14
  #  clear_sky_group: clearBkgBrightnessTemperaturePredictor
  #  threshold: {8: 5.0, 9: 5.0, 10: 5.0, 13: 5.0}
- #- name: only_clear_clear
- #  method: H16
- #  fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}
- #  threshold: {8: 2.0, 9: 2.0, 10: 2.0, 13: 2.0}
+  - name: only_clear_clear
+    method: H16
+    fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}
+    threshold: {8: 2.00, 9: 2.00, 10: 2.00, 13: 2.00}
 
 # recompute the lapse rate mean from the selected samples (the obsout lapseRate is tlapse - input mean)
 tlapmean:
