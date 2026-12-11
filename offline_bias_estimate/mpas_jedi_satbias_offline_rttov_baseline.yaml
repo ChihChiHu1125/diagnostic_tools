@@ -8,14 +8,14 @@
 # predlist1, dataSelCri = cloud_consistent 5.0K
 expname_tag: rttov_baseline_caH16_constant_nobiasqc
 
-instruments: [ahi_himawari9]
+instruments: [ahi-cld_himawari9]
 
 # ---------------------------------------------------------------------------
 # Data location (same layout as plot_omb_binned.yaml)
 #   Placeholders in path_template: {root} {experiment} {cycle}=YYYYMMDDHH {lead}
 #   {instrument} {type} (= obsout.type) {expname_tag}, and any key under `templates`
 # ---------------------------------------------------------------------------
-root: /scratch/users/industry/nea/hucc/regional_mpasjedi
+root: /home/project/17001770/weather_department/dae/hucc/regional_mpasjedi
 path_template: "{root}/{experiment}/Verification/fc/mean/{cycle}/0hr/dbOut/obsout_{type}_{instrument}.h5"
 lead: 0
 # templates: {member: mean}       # extra placeholders, e.g. {member} in path_template
@@ -25,9 +25,9 @@ experiment: hucc_hofx_forecast_H-rttov-baranQiQs_3km_for_baseline   # one
 
 # cycles: left out -> every YYYYMMDDHH found on disk for path_template (selected times)
 cycles:
-  start: 2024091613
+  start: 2024091615
   end: 2024092612
-  interval_hours: 1
+  interval_hours: 3
 # cycles: [2024091700, 2024091706, 2024091712]
 
 skip_missing: true                 # false: stop at the first cycle without an obsout file
