@@ -4,7 +4,7 @@
 # Templates in satbias_output / tlapmean paths: {expname_tag} {instrument} {type},
 # and {output_dir} (= satbias_output.dir, after formatting)
 
-expname_tag: rttov_baseline_caH16_constant_alldata
+expname_tag: rttov_baseline_caH16_constant_thickness_onlyclear
 
 instruments: [ahi-cld_himawari9]
 
@@ -71,6 +71,8 @@ groups:
 #                    symmetricCloudImpactIR_order_3Predictor]
 predictors:
   - constantPredictor
+  - thickness_200_50hPaPredictor
+  - thickness_850_300hPaPredictor
  #- symmetricCloudImpactIRPredictor
  #- symmetricCloudImpactIR_order_2Predictor
  #- symmetricCloudImpactIR_order_3Predictor
