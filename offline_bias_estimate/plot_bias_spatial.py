@@ -6,8 +6,11 @@ Rows = channels; per cycle three figures:
   <prefix>_BT_<tag>_<cycle>      model BT before BC | model BT after BC | observed BT
                                  (one colour range per channel)
   <prefix>_OmB_<tag>_<cycle>     O-B before BC | O-B after BC (one colour range per channel)
-  <prefix>_terms_<tag>_<cycle>   O-B before BC | beta_k * p_k of every predictor | total
-                                 (terms and total share one colour range per channel)
+  <prefix>_term-<name>_<tag>_<cycle>   one figure per predictor <name>:
+                                 O-B before BC | predictor value p | beta * p | total
+                                 correction (beta * p and total share one colour range)
+  (bias.source file without bias.file_terms: <prefix>_total_<tag>_<cycle> with
+   O-B before BC | total correction)
 
 Model BT before BC = hofx - ObsBias (hofx_includes_bias) and after BC = before + bias.
 bias.source:
@@ -107,8 +110,8 @@ def read_cycle(cfg, cycle, channels, criteria, groups):
             fb = np.zeros_like(h)
         fb = np.where(pob._ok(fb), fb, np.nan)
         raw = h - fb if incl else h
-        terms = pob.offline_terms(f, tcfg) if tcfg is not None else []
-        total = fb if bias_mode(cfg) == "file" else sum(t for _, t in terms)
+        terms = pob.offline_terms(f, tcfg, with_values=True) if tcfg is not None else []
+        total = fb if bias_mode(cfg) == "file" else sum(t for _, t, _ in terms)
         ctx = off.FileContext(f, groups, chan_list)
         mask = np.ones(o.shape, dtype=bool)
         for name, params in criteria:
@@ -122,7 +125,8 @@ def read_cycle(cfg, cycle, channels, criteria, groups):
         i = chan_list.index(ch)
         m = mask[:, i]
         d = {"lat": lat[m], "lon": lon[m], "obs": o[m, i], "raw": raw[m, i],
-             "total": total[m, i], "terms": [(n, t[m, i]) for n, t in terms]}
+             "total": total[m, i], "terms": [(n, t[m, i]) for n, t, _ in terms],
+             "preds": [(n, p[m, i]) for n, _, p in terms]}
         d["bc"] = d["raw"] + d["total"]
         if bias_mode(cfg) == "file" and terms:
             # the terms should add up to the file bias, if file_terms is the right satbias
@@ -156,7 +160,12 @@ def auto_range(arrays, pct, symmetric):
 
 
 def color_range(pcfg, key, ch, arrays, symmetric):
-    v = per_channel(pcfg.get(key), ch)
+    """key: yaml key under plot, or ("pred_range", predictor name) for a predictor value"""
+    if isinstance(key, tuple):
+        spec = (pcfg.get(key[0]) or {}).get(key[1]) if isinstance(pcfg.get(key[0]), dict) else None
+        v = per_channel(spec, ch)
+    else:
+        v = per_channel(pcfg.get(key), ch)
     if v is None:
         return auto_range(arrays, float(pcfg.get("auto_pct", 99)), symmetric)
     if symmetric and np.isscalar(v):
@@ -190,7 +199,7 @@ def make_axes(nrows, ncols, pcfg, carto):
                         layout="constrained", subplot_kw=kw)
 
 
-def draw(ax, d, values, vr, cmap, title, pcfg, carto, extent):
+def draw(ax, d, values, vr, cmap, title, pcfg, carto, extent, unit="K"):
     if carto:
         ccrs, cfeature = carto
         ax.set_extent(extent, crs=ccrs.PlateCarree())
@@ -208,13 +217,13 @@ def draw(ax, d, values, vr, cmap, title, pcfg, carto, extent):
         ax.tick_params(labelsize=7)
         kw = {}
     ok = np.isfinite(values)
-    sc = ax.scatter(d["lon"][ok], d["lat"][ok], c=values[ok], s=float(pcfg.get("marker_size", 2)),
+    sc = ax.scatter(d["lon"][ok], d["lat"][ok], c=values[ok], s=float(pcfg.get("marker_size", 0.3)),
                     marker="s", linewidths=0, cmap=cmap, vmin=vr[0], vmax=vr[1], **kw)
     ax.set_title(f"{title}\n{stats_text(values)}", fontsize=8.5)
     cb = plt.colorbar(sc, ax=ax, orientation="horizontal", fraction=0.05, pad=0.04,
                       extend="both")
     cb.ax.tick_params(labelsize=7)
-    cb.set_label("K", fontsize=7)
+    cb.set_label(unit, fontsize=7)
 
 
 def figure(data, channels, columns, title, pcfg, carto):
@@ -237,7 +246,8 @@ def figure(data, channels, columns, title, pcfg, carto):
                 ax.set_visible(False)
                 continue
             label, fn, grp = cols[ic]
-            draw(ax, d, fn(d), ranges[grp], grp[3], f"Band{ch}  {label}", pcfg, carto, extent)
+            draw(ax, d, fn(d), ranges[grp], grp[3], f"Band{ch}  {label}", pcfg, carto, extent,
+                 unit=grp[4] if len(grp) > 4 else "K")
     fig.suptitle(title, fontsize=11)
     return fig
 
@@ -306,16 +316,21 @@ def main():
                 ("O−B after BC", lambda d: d["obs"] - d["bc"], OMB)] for ch in channels},
                 f"{head}\nO−B before and after bias correction", pcfg, carto)),
         }
-        tcols = {}
-        for ch in channels:
-            cols = [("O−B before BC", lambda d: d["obs"] - d["raw"], OMB3)]
-            for k, (name, _) in enumerate(data[ch]["terms"]):
-                cols.append((f"β·p  {name}", lambda d, k=k: d["terms"][k][1], TERM))
-            cols.append(("total correction", lambda d: d["total"], TERM))
-            tcols[ch] = cols
-        figs["terms"] = figure(data, channels, tcols,
-                               f"{head}\nbias correction terms β·p (added to the model BT; "
-                               f"O−B after = O−B before − total)", pcfg, carto)
+        names = [n for n, _ in data[channels[0]]["terms"]]
+        note = "β·p is added to the model BT; O−B after = O−B before − total"
+        for k, name in enumerate(names):
+            PRED = ("pred", False, ("pred_range", name), pcfg.get("cmap_pred", "viridis"), "")
+            figs[f"term-{name}"] = figure(data, channels, {ch: [
+                ("O−B before BC", lambda d: d["obs"] - d["raw"], OMB3),
+                (f"predictor {name}", lambda d, k=k: d["preds"][k][1], PRED),
+                (f"β·p  {name}", lambda d, k=k: d["terms"][k][1], TERM),
+                ("total correction", lambda d: d["total"], TERM)] for ch in channels},
+                f"{head}\npredictor {name}: value p and correction β·p ({note})", pcfg, carto)
+        if not names:
+            figs["total"] = figure(data, channels, {ch: [
+                ("O−B before BC", lambda d: d["obs"] - d["raw"], OMB3),
+                ("total correction", lambda d: d["total"], TERM)] for ch in channels},
+                f"{head}\ntotal bias correction ({note})", pcfg, carto)
         for kind, fig in figs.items():
             out = os.path.join(odir, f"{prefix}_{kind}_{tag}_{cycle}.{fmt}")
             fig.savefig(out, dpi=dpi)

@@ -450,9 +450,10 @@ def offline_text(cfg):
     return f"offline β ({os.path.basename(str(o['satbias']))}) × predictors ({', '.join(names)}){tl}"
 
 
-def offline_terms(f, cfg):
+def offline_terms(f, cfg, with_values=False):
     """[(coefficient name, beta_k * p_k as (nlocs, nchans) in obsout channel order)] with
-    the coefficients of bias.offline (experiment / cycle from cfg _experiment / _cycle)"""
+    the coefficients of bias.offline (experiment / cycle from cfg _experiment / _cycle);
+    with_values: [(name, beta_k * p_k, p_k)]"""
     sb, chans, beta, preds, shift = offline_check(cfg, cfg.get("_experiment", ""), [])
     chan_list = [int(c) for c in f["Channel"][:]]
     nch = len(chan_list)
@@ -476,6 +477,8 @@ def offline_terms(f, cfg):
             values["lapseRate"] = t
             if "lapseRate_order_2" in values:
                 values["lapseRate_order_2"] = t ** 2
+    if with_values:
+        return [(name, values[name] * coef(name)[None, :], values[name]) for name, _ in preds]
     return [(name, values[name] * coef(name)[None, :]) for name, _ in preds]
 
 
