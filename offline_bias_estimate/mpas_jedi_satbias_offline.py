@@ -103,15 +103,23 @@ CRITERION_CLOUD_METHODS = ('O14', 'H16')
 CRITERION_CLEAR_SKY_GROUP = 'clearBkgBrightnessTemperaturePredictor'
 VALID_BT_MAX = 1.0e10    # larger |BT| is an IODA fill value
 
+_CRITERION_WARNED = set()
+
+def warn_missing_channels(where, missing):
+    '''print once per setting and channel list: those channels get no observations'''
+    key = (where, tuple(missing))
+    if missing and key not in _CRITERION_WARNED:
+        _CRITERION_WARNED.add(key)
+        print(f"Warning: no {where} for channels {missing}: no observations used")
+
 def per_channel(value, channels, where):
-    '''a scalar, or {channel: value} that covers every channel -> array (channel,)'''
+    '''a scalar, or {channel: value} -> array (channel,); NaN (no observations) for
+       channels missing from the dict'''
     if not isinstance(value, dict):
         return np.full(len(channels), float(value))
     value = {int(k): float(v) for k, v in value.items()}
-    missing = [ch for ch in channels if ch not in value]
-    if missing:
-        raise ValueError(f"{where} has no value for channels {missing}")
-    return np.array([value[ch] for ch in channels])
+    warn_missing_channels(where, [ch for ch in channels if ch not in value])
+    return np.array([value.get(ch, np.nan) for ch in channels])
 
 def criterion_bt(ctx, method, clear_sky_group, fixed_bclr, where):
     '''(obsBT, modelBT, Bclr, valid) as (location, channel); modelBT = hofx - bias (without BC);
@@ -128,10 +136,8 @@ def criterion_bt(ctx, method, clear_sky_group, fixed_bclr, where):
         c = ctx.read2d(clear_sky_group).astype(np.float64)
     else:
         fixed = {int(k): float(v) for k, v in (fixed_bclr or DEFAULT_FIXED_BCLR).items()}
-        missing = [ch for ch in ctx.channels if ch not in fixed]
-        if missing:
-            raise ValueError(f"{where}.fixed_bclr has no value for channels {missing}")
-        c = np.broadcast_to(np.array([fixed[ch] for ch in ctx.channels])[None, :], o.shape)
+        warn_missing_channels(f"{where}.fixed_bclr", [ch for ch in ctx.channels if ch not in fixed])
+        c = np.broadcast_to(np.array([fixed.get(ch, np.nan) for ch in ctx.channels])[None, :], o.shape)
     valid = np.ones(o.shape, dtype=bool)
     for x in (o, b, c):
         valid &= np.isfinite(x) & (np.abs(x) < VALID_BT_MAX)

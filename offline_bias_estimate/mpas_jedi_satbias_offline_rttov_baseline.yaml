@@ -130,11 +130,11 @@ satbias_output:
 #   variable_range     var, min, max          e.g. {name: variable_range, var: MetaData/sensorZenithAngle, max: 60}
 #   variable_in        var, values            e.g. {name: variable_in, var: MetaData/cloudType, values: [6]}
 # cloud criteria (independent of obs_error.ca); O, B = hofx - ObsBias are without BC:
-#   threshold        K; one value for all channels, or {channel: K} covering every channel
+#   threshold        K; one value for all channels, or {channel: K} (channels not listed: no observations)
 #   method           O14: Bclr from the obsout group clear_sky_group
 #                         (default clearBkgBrightnessTemperaturePredictor; ClearSkyHofX also works)
 #                    H16: Bclr = fixed_bclr {channel: K}
-#                         (default {8: 234, 9: 246, 10: 258.8, 13: 292}, must cover every channel)
+#                         (default {8: 234, 9: 246, 10: 258.8, 13: 292}; channels not listed: no observations)
 #                    S26 is not allowed: these criteria need the observed and model clouds apart
 #   observations with missing O, B or Bclr are not selected
 # new criteria: see register_criterion in mpas_jedi_satbias_offline.py
