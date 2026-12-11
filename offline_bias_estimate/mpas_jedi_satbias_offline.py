@@ -333,7 +333,12 @@ def resolve_predictors(spec, fname):
 
 # =========================================================
 class ObsoutReader():
-    ERR = '__obs_error__'   # buffer key of the error used for R
+    '''Reads the obsout files one at a time and keeps, per channel, only the sums the
+       solution needs (memory does not grow with the number of files or observations):
+         H   = sum P R^-1 P^T     g   = sum P R^-1 d                 (normal equations)
+         sP  = sum P   sPP = sum P P^T   sPd = sum P d   sd = sum d   sdd = sum d^2
+         serr = sum err,  n                                         (statistics)
+       P = predictors (npred, nobs), d = O - B without bias correction, R = diag(err^2)'''
 
     def __init__(self, fname, groups, predictors, criteria, obs_error):
         self.groups    = groups
@@ -344,9 +349,9 @@ class ObsoutReader():
             self.channels = [int(ch) for ch in f['Channel'][:]]
         pairs = resolve_predictors(predictors, fname)
         self.predictorNames = [n for n, _ in pairs]
-        # coefficient name -> buffer key: the obsout variable, or "__computed__<name>"
+        # coefficient name -> value key: the obsout variable, or "__computed__<name>"
         self.predictorVars  = {}
-        self.computed       = {}                   # buffer key -> (kind, params)
+        self.computed       = {}                   # value key -> (kind, params)
         for n, src in pairs:
             if isinstance(src, tuple):
                 key = f"__computed__{n}"
@@ -361,48 +366,72 @@ class ObsoutReader():
         self.file_keys = list(dict.fromkeys([v for v in self.predictorVars.values()
                                              if v not in self.computed] +
                                             [groups['obs'], groups['hofx'], groups['bias']]))
-        self.keys = self.file_keys + list(self.computed)
-        # _buf[key][ich]: list of selected values from each file; concatenated by finalize()
-        self._buf = {key: [[] for _ in self.channels] for key in self.keys + [self.ERR]}
-        self.data = None
+        npred = len(self.predictorNames)
+        self.acc = [dict(n=0, H=np.zeros((npred, npred)), g=np.zeros(npred),
+                         sP=np.zeros(npred), sPP=np.zeros((npred, npred)), sPd=np.zeros(npred),
+                         sd=0.0, sdd=0.0, serr=0.0) for _ in self.channels]
+        self.lapse_shift = None                     # set by update_tlapmean
+
+    def _select(self, fname, f):
+        '''(values {key: (nlocs, nchans)}, err, mask) of one open obsout file'''
+        channels = [int(ch) for ch in f['Channel'][:]]
+        if channels != self.channels:
+            raise ValueError(f"Channels in {fname} differ from the first obsout file")
+        ctx  = FileContext(f, self.groups, channels)
+        # Rinv = 1/err**2 needs a positive, finite error (also drops fill values)
+        err  = self.obs_error.compute(ctx)
+        mask = np.isfinite(err) & (err > 0)
+        for name, params in self.criteria:
+            sel = np.asarray(CRITERIA[name](ctx, **params), dtype=bool)
+            if sel.ndim == 1:
+                sel = sel[:, None]
+            mask &= sel
+        values = {key: ctx.read2d(key).astype(np.float64) for key in self.file_keys}
+        for key, (kind, params) in self.computed.items():
+            v = np.asarray(COMPUTED_PREDICTORS[kind][0](ctx, **params), np.float64)
+            values[key] = np.broadcast_to(v[:, None], err.shape) if v.ndim == 1 else v
+            # e.g. no ClearSkyHofX / fixed_bclr for the point: not used
+            mask &= np.isfinite(values[key])
+        return values, err, mask
+
+    def _predictors(self, values, sel, ich):
+        '''(npred, nsel) predictor matrix of channel ich, with the tlapmean update applied'''
+        rows = []
+        for p in self.predictorNames:
+            x = values[self.predictorVars[p]][sel, ich]
+            if self.lapse_shift is not None and p in ('lapseRate', 'lapseRate_order_2'):
+                t = values[self.predictorVars['lapseRate']][sel, ich] + self.lapse_shift[ich]
+                x = t if p == 'lapseRate' else t**2
+            rows.append(x)
+        return np.vstack(rows) if rows else np.zeros((0, int(sel.sum())))
 
     def add_file(self, fname):
+        g = self.groups
         with h5py.File(fname, "r") as f:
-            channels = [int(ch) for ch in f['Channel'][:]]
-            if channels != self.channels:
-                raise ValueError(f"Channels in {fname} differ from the first obsout file")
-            ctx  = FileContext(f, self.groups, channels)
-            # Rinv = 1/err**2 needs a positive, finite error (also drops fill values)
-            err  = self.obs_error.compute(ctx)
-            mask = np.isfinite(err) & (err > 0)
-            for name, params in self.criteria:
-                sel = np.asarray(CRITERIA[name](ctx, **params), dtype=bool)
-                if sel.ndim == 1:
-                    sel = sel[:, None]
-                mask &= sel
-            values = {key: ctx.read2d(key).astype(np.float64) for key in self.file_keys}
-            for key, (kind, params) in self.computed.items():
-                values[key] = np.asarray(COMPUTED_PREDICTORS[kind][0](ctx, **params), np.float64)
-                if values[key].ndim == 1:
-                    values[key] = np.broadcast_to(values[key][:, None], err.shape)
-                # e.g. no ClearSkyHofX / fixed_bclr for the point: not used
-                mask &= np.isfinite(values[key])
-            for key in self.keys:
-                var = values[key]
-                for ich in range(len(self.channels)):
-                    self._buf[key][ich].append(var[mask[:, ich], ich])
-            for ich in range(len(self.channels)):
-                self._buf[self.ERR][ich].append(err[mask[:, ich], ich])
+            values, err, mask = self._select(fname, f)
+        for ich, a in enumerate(self.acc):
+            sel = mask[:, ich]
+            if not sel.any():
+                continue
+            P = self._predictors(values, sel, ich)
+            d = values[g['obs']][sel, ich] - values[g['hofx']][sel, ich] + values[g['bias']][sel, ich]
+            e = err[sel, ich]
+            PR = P / e**2
+            a['n']    += d.size
+            a['H']    += PR @ P.T
+            a['g']    += PR @ d
+            a['sP']   += P.sum(axis=1)
+            a['sPP']  += P @ P.T
+            a['sPd']  += P @ d
+            a['sd']   += d.sum()
+            a['sdd']  += d @ d
+            a['serr'] += e.sum()
         print(f"read {fname}: kept {int(mask.sum())} of {mask.size} (location x channel)")
 
-    def finalize(self):
-        self.data = {key: [np.concatenate(values) for values in per_channel]
-                     for key, per_channel in self._buf.items()}
-        self._buf = None
-
-    def update_tlapmean(self, tlapmean_input, tlapmean_output, instrument):
+    def update_tlapmean(self, fnames, tlapmean_input, tlapmean_output, instrument):
         # the lapseRate predictor in obsout is (tlapse - tlapmean_input): restore tlapse,
-        # re-center it on the mean of the selected samples, and write the new tlapmean
+        # re-center it on the mean of the selected samples, and write the new tlapmean.
+        # A first pass over the files (lapseRate only); call before add_file.
         if 'lapseRate' not in self.predictorNames:
             print("Warning: lapseRate not in predictors, tlapmean not updated.")
             return
@@ -419,30 +448,20 @@ class ObsoutReader():
                         tmean_in[self.channels.index(channel)] = float(parts[2])
         else:
             print(f"Warning: tlapmean input {tlapmean_input} not exist, assume zero tlapmean.")
+        s, n = np.zeros(len(self.channels)), np.zeros(len(self.channels))
+        for fname in fnames:
+            with h5py.File(fname, "r") as f:
+                values, _, mask = self._select(fname, f)
+            s += np.where(mask, values[key], 0.0).sum(axis=0)
+            n += mask.sum(axis=0)
+        # no observation to recompute tlapmean, keep 0
+        tmean = np.where(n > 0, tmean_in + s/np.maximum(n, 1), 0.0)
+        self.lapse_shift = tmean_in - tmean         # new lapseRate = file value + shift
         os.makedirs(os.path.dirname(os.path.abspath(tlapmean_output)), exist_ok=True)
         with open(tlapmean_output, "w") as f:
             for ich, ch in enumerate(self.channels):
-                tlapse = self.data[key][ich] + tmean_in[ich]
-                # no observation to recompute tlapmean, keep 0
-                tmean  = tlapse.mean() if tlapse.size > 0 else 0.0
-                tlapse = tlapse - tmean
-                self.data[key][ich] = tlapse
-                if 'lapseRate_order_2' in self.predictorNames:
-                    self.data[self.predictorVars['lapseRate_order_2']][ich] = tlapse**2
-                f.write(f"{instrument} {ch} {tmean:.6E}\n")
+                f.write(f"{instrument} {ch} {tmean[ich]:.6E}\n")
         print("Updated tlapmean to", tlapmean_output)
-
-    def get_Predictor(self, ich):
-        # (npred, nobs)
-        return np.vstack([self.data[self.predictorVars[p]][ich] for p in self.predictorNames])
-
-    def get_Yd(self, ich):
-        # O - B without bias correction
-        g = self.groups
-        return self.data[g['obs']][ich] - self.data[g['hofx']][ich] + self.data[g['bias']][ich]
-
-    def get_Rinv(self, ich):
-        return 1.0/(self.data[self.ERR][ich]**2)
 
 
 # =========================================================
@@ -537,12 +556,6 @@ class SatbiasIO():
 # =========================================================
 # solver
 # =========================================================
-def _mean(x):
-    return float(np.mean(x)) if x.size > 0 else np.nan
-
-def _rms(x):
-    return float(np.sqrt(np.mean(x**2))) if x.size > 0 else np.nan
-
 class MPAS_JEDI_BiasCorrection():
     def __init__(self, obsout_reader, satbias_io):
         self.obsout_reader = obsout_reader
@@ -554,28 +567,28 @@ class MPAS_JEDI_BiasCorrection():
     def solve_beta(self, ich):
         # hessian: [B^-1 + P @ R^-1 @ P^T]
         # beta =   [B^-1 + P @ R^-1 @ P^T]^-1 [B^-1@beta0 + P @ R^-1 @ Yd]
-        pred   = self.obsout_reader.get_Predictor(ich)
-        Rinv   = self.obsout_reader.get_Rinv(ich)
-        Yd     = self.obsout_reader.get_Yd(ich)
+        a      = self.obsout_reader.acc[ich]
+        n      = a['n']
         beta0  = self.satbias_io.getBeta(ich)
         # B is diagonal: invert element-wise, since pinv drops small variances next to 1e20 ones
         Binv   = np.diag(1.0/np.diag(self.satbias_io.getCov(ich)))
-        P_Rinv = pred * Rinv[None, :]
-        A      = np.linalg.pinv(Binv + P_Rinv @ pred.T)
-        beta   = A @ (Binv @ beta0 + P_Rinv @ Yd)
-        self.satbias_io.set(ich, beta, np.diag(A), Yd.size)
+        A      = np.linalg.pinv(Binv + a['H'])
+        beta   = A @ (Binv @ beta0 + a['g'])
+        self.satbias_io.set(ich, beta, np.diag(A), n)
 
-        omb_bc = Yd - pred.T @ beta
+        # statistics of d and of d - P^T beta from the sums (no per-observation data kept)
+        div  = (lambda x: float(x)/n) if n > 0 else (lambda x: np.nan)
+        sdd_after = a['sdd'] - 2.0*beta @ a['sPd'] + beta @ a['sPP'] @ beta
         return {
             'channel':          self.channels[ich],
-            'obs_num':          Yd.size,
-            'omb_mean_before':  _mean(Yd),
-            'omb_rms_before':   _rms(Yd),
-            'omb_mean_after':   _mean(omb_bc),
-            'omb_rms_after':    _rms(omb_bc),
-            'bias_total':       _mean(pred.T @ beta),
-            'obs_error_mean':   _mean(1.0/np.sqrt(Rinv)),
-            'bias_components':  [_mean(pred[i]*beta[i]) for i in range(len(self.predNames))],
+            'obs_num':          n,
+            'omb_mean_before':  div(a['sd']),
+            'omb_rms_before':   np.sqrt(div(a['sdd'])),
+            'omb_mean_after':   div(a['sd'] - beta @ a['sP']),
+            'omb_rms_after':    np.sqrt(max(div(sdd_after), 0.0)) if n > 0 else np.nan,
+            'bias_total':       div(beta @ a['sP']),
+            'obs_error_mean':   div(a['serr']),
+            'bias_components':  [div(a['sP'][i]*beta[i]) for i in range(len(self.predNames))],
             'beta':             beta,
             'beta_variance':    np.diag(A),
         }
@@ -718,15 +731,14 @@ def run_instrument(cfg, instrument):
         return
     obsout = ObsoutReader(obsout_fnames[0], cfg['groups'], cfg['predictors'], cfg['criteria'],
                           cfg['obs_error_model'])
-    for fname in obsout_fnames:
-        obsout.add_file(fname)
-    obsout.finalize()
-
     tlapmean = cfg.get('tlapmean') or {}
     if tlapmean.get('update', False):
         tlapmean_input = _none_if_null(tlapmean.get('input'))
-        obsout.update_tlapmean(tlapmean_input.format(**fmt) if tlapmean_input else None,
+        obsout.update_tlapmean(obsout_fnames,
+                               tlapmean_input.format(**fmt) if tlapmean_input else None,
                                tlapmean['output'].format(**fmt), instrument)
+    for fname in obsout_fnames:
+        obsout.add_file(fname)
 
     satbias = SatbiasIO(obsout.predictorNames, obsout.channels, cfg['prior_variance'])
     if cfg['satbias_input'] is None:
