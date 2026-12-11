@@ -42,24 +42,24 @@ channels: [8, 9, 10, 13]   # columns of the figure
 bias_correction: true
 bias:
   group: ObsBias
-  hofx_includes_bias: true   # true: hofx = H(x) + ObsBias (JEDI default)
-  source: file               # bias added for the bias-corrected model BT:
+  hofx_includes_bias: false   # true: hofx = H(x) + ObsBias (JEDI default)
+  source: offline               # bias added for the bias-corrected model BT:
                              #   file    -> obsout <group> (as applied in that run)
                              #   offline -> coefficients of offline_bias_estimate x
                              #              predictors of the obsout file (bias.offline)
                              # (new sources: @register_bias_source in plot_omb_binned.py)
-  # offline:                 # only for source: offline
+  offline:                 # only for source: offline
   #   # satbias h5 written by offline_bias_estimate; placeholders {root} {experiment}
   #   # {lead} and the keys under `templates`
-  #   satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_alldata/satbias_ahi-cld_himawari9.h5
+    satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_alldata/satbias_ahi-cld_himawari9.h5
   #   # same syntax (and coefficient names) as `predictors` in the offline yaml; left
   #   # out -> every coefficient of the satbias file from the obsout group <name>Predictor
-  #   predictors:
-  #     - constantPredictor
+    predictors:
+      - constantPredictor
   #   # - {compute: ca, method: H16, fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}}
   #   # only if the offline run had tlapmean.update: true (its input and output files)
   #   tlapmean: {input: null, output: null}
-  #   tag: offline             # file names get BC-<tag>
+    tag: offline             # file names get BC-<tag>
 clear_sky_group: ClearSkyHofX
 
 # Cloud effect CA (B, O, Bclr all WITHOUT bias correction; only BT colder than Bclr counts)
@@ -231,7 +231,7 @@ plot:
 # ---------------------------------------------------------------------------
 output:
   dir: ./figs
-  prefix: ahi_himawari9_rttov_baseline_H16
+  prefix: ahi_himawari9_rttov_baseline_H16_BC_constant_alldata
   format: png
   dpi: 150
   table: true              # also write the binned N / mean / std / rms as text
