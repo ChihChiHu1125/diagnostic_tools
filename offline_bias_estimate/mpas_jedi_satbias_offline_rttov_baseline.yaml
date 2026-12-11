@@ -6,7 +6,7 @@
 
 # a 10-day cycle run, only assimilating conventional obs, and run Hofx at selected cycles
 # predlist1, dataSelCri = cloud_consistent 5.0K
-expname_tag: rttov_baseline
+expname_tag: rttov_baseline_caH16_constant_nobiasqc
 
 instruments: [ahi_himawari9]
 
@@ -15,19 +15,19 @@ instruments: [ahi_himawari9]
 #   Placeholders in path_template: {root} {experiment} {cycle}=YYYYMMDDHH {lead}
 #   {instrument} {type} (= obsout.type) {expname_tag}, and any key under `templates`
 # ---------------------------------------------------------------------------
-root: /home/project/17001770/weather_department/dae/hucc/regional_mpasjedi
-path_template: "{root}/{experiment}/{cycle}/bg/dbOut/obsout_{type}_{instrument}.h5"
+root: /scratch/users/industry/nea/hucc/regional_mpasjedi
+path_template: "{root}/{experiment}/Verification/fc/mean/{cycle}/0hr/dbOut/obsout_{type}_{instrument}.h5"
 lead: 0
 # templates: {member: mean}       # extra placeholders, e.g. {member} in path_template
 
-experiment: taosun_3dhybrid_ConvDA_6Hourly_BackgroundBlending-6H_selected_times   # one
+experiment: hucc_hofx_forecast_H-rttov-baranQiQs_3km_for_baseline   # one
                                    # experiment -> one set of coefficients
 
 # cycles: left out -> every YYYYMMDDHH found on disk for path_template (selected times)
-# cycles:
-#   start: 2024091700
-#   end: 2024092700
-#   interval_hours: 6
+cycles:
+  start: 2024091613
+  end: 2024092612
+  interval_hours: 1
 # cycles: [2024091700, 2024091706, 2024091712]
 
 skip_missing: true                 # false: stop at the first cycle without an obsout file
@@ -73,9 +73,9 @@ groups:
 #                    symmetricCloudImpactIR_order_3Predictor]
 predictors:
   - constantPredictor
-  - symmetricCloudImpactIRPredictor
-  - symmetricCloudImpactIR_order_2Predictor
-  - symmetricCloudImpactIR_order_3Predictor
+ #- symmetricCloudImpactIRPredictor
+ #- symmetricCloudImpactIR_order_2Predictor
+ #- symmetricCloudImpactIR_order_3Predictor
 
 # Observation error for R = diag(err^2)
 #   source: file -> obsout error group (groups.err, e.g. EffectiveError)
@@ -88,19 +88,19 @@ predictors:
 #     H16 -> same mean form, Bclr = fixed_bclr[channel]
 #     S26 -> max(max(Bclr - B, 0), max(Bclr - O, 0)), Bclr from s26_bclr: clear_sky_hofx | fixed
 obs_error:
-  source: file
+  source: ramp
   ca:
-    method: O14
+    method: H16
     s26_bclr: clear_sky_hofx   # only for method S26 (O14 always ClearSkyHofX, H16 always fixed):
                                #   clear_sky_hofx -> Bclr = clear-sky BT from the obsout (clear_sky_group)
                                #   fixed          -> Bclr = fixed_bclr[channel]
     clear_sky_group: ClearSkyHofX
     fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}
   ramp:
-    8:  {x0: 0.5, x1: 17.0, err0: 3.00, err1: 13.4}
-    9:  {x0: 0.5, x1: 22.5, err0: 3.50, err1: 16.8}
-    10: {x0: 0.5, x1: 27.5, err0: 3.10, err1: 20.0}
-    13: {x0: 0.5, x1: 36.0, err0: 2.56, err1: 40.5}
+    8:  {x0: 0.5, x1: 12.5, err0: 1.90, err1: 13.9}
+    9:  {x0: 0.5, x1: 19.5, err0: 2.00, err1: 18.3}
+    10: {x0: 0.5, x1: 26.5, err0: 1.80, err1: 22.3}
+    13: {x0: 0.5, x1: 36.5, err0: 3.80, err1: 38.4}
 
 # initial satbias (beta0 and its error variance); null = start from zero beta with prior_variance
 satbias_input: null
@@ -116,7 +116,7 @@ prior_variance: 1.0e+20
 prior_err_inflation: 1.0
 
 satbias_output:
-  dir: /home/project/17001770/weather_department/dae/hucc/VarBC_stats/offline_satbias_files/{expname_tag}/coeff
+  dir: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/{expname_tag}/
   h5:  satbias_{instrument}.h5
   csv: satbias_{instrument}.csv             # null = no csv
 
