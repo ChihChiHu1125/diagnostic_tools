@@ -102,6 +102,7 @@ def qc_pass(ctx):
 CRITERION_CLOUD_METHODS = ('O14', 'H16')
 CRITERION_CLEAR_SKY_GROUP = 'clearBkgBrightnessTemperaturePredictor'
 VALID_BT_MAX = 1.0e10    # larger |BT| is an IODA fill value
+FILL_ABS_MAX = 1.0e30    # larger |value| of any variable is an IODA fill value
 
 _CRITERION_WARNED = set()
 
@@ -451,6 +452,9 @@ class ObsoutReader():
                 sel = sel[:, None]
             mask &= sel
         values = {key: ctx.read2d(key).astype(np.float64) for key in self.file_keys}
+        for v in values.values():
+            # O, hofx, bias and file predictors: drop fill values (float fill -3.4e38)
+            mask &= np.isfinite(v) & (np.abs(v) < FILL_ABS_MAX)
         for key, (kind, params) in self.computed.items():
             v = np.asarray(COMPUTED_PREDICTORS[kind][0](ctx, **params), np.float64)
             values[key] = np.broadcast_to(v[:, None], err.shape) if v.ndim == 1 else v
