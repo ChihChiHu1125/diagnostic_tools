@@ -48,10 +48,11 @@ bias:
                              #   offline -> coefficients of offline_bias_estimate x
                              #              predictors of the obsout file (bias.offline)
                              # (new sources: @register_bias_source in plot_omb_binned.py)
+  compare_nobc: true
   offline:                 # only for source: offline
   #   # satbias h5 written by offline_bias_estimate; placeholders {root} {experiment}
   #   # {lead} and the keys under `templates`
-    satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_alldata/satbias_ahi-cld_himawari9.h5
+    satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_onlyclear/satbias_ahi-cld_himawari9.h5
   #   # same syntax (and coefficient names) as `predictors` in the offline yaml; left
   #   # out -> every coefficient of the satbias file from the obsout group <name>Predictor
     predictors:
@@ -231,7 +232,7 @@ plot:
 # ---------------------------------------------------------------------------
 output:
   dir: ./figs
-  prefix: ahi_himawari9_rttov_baseline_H16_BC_constant_alldata
+  prefix: ahi_himawari9_rttov_baseline_H16_BC_constant_onlyclear
   format: png
   dpi: 150
   table: true              # also write the binned N / mean / std / rms as text
