@@ -21,7 +21,7 @@ experiment: hucc_hofx_forecast_H-rttov-baranQiQs_3km_for_baseline
 # one figure set per cycle: a list, or {start, end, interval_hours}
 cycles: [2024091700]
 
-channels: [8, 9, 10, 13]   # rows of the figures
+channels: [8]   # rows of the figures
 
 obsout:
   type: hofx               # hofx | da (group names as in mpas_jedi_satbias_offline.yaml)
@@ -43,7 +43,7 @@ bias:
   hofx_includes_bias: true
   source: offline            # file | offline
   offline:
-    satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_thickness_onlyclear/satbias_ahi-cld_himawari9.h5
+    satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_thickness_cloud_consistent/satbias_ahi-cld_himawari9.h5
     # same syntax (and coefficient names) as `predictors` in the offline yaml; left out
     # -> every coefficient of the satbias file from the obsout group <name>Predictor
     predictors:
