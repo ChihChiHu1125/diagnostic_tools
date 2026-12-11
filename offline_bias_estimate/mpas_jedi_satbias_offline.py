@@ -95,20 +95,77 @@ def qc_pass(ctx):
     '''Observations that passed all UFO QC (QC flag == 0).'''
     return ctx.read2d(ctx.groups['qc']) == 0
 
+# Clear-sky BT for the cloud criteria (independent of obs_error.ca). Both the observed and
+# the model cloud are needed, so only the methods that keep them apart are allowed:
+#   O14: Bclr from the obsout group clear_sky_group
+#   H16: Bclr = fixed_bclr per channel
+CRITERION_CLOUD_METHODS = ('O14', 'H16')
+CRITERION_CLEAR_SKY_GROUP = 'clearBkgBrightnessTemperaturePredictor'
+VALID_BT_MAX = 1.0e10    # larger |BT| is an IODA fill value
+
+def per_channel(value, channels, where):
+    '''a scalar, or {channel: value} that covers every channel -> array (channel,)'''
+    if not isinstance(value, dict):
+        return np.full(len(channels), float(value))
+    value = {int(k): float(v) for k, v in value.items()}
+    missing = [ch for ch in channels if ch not in value]
+    if missing:
+        raise ValueError(f"{where} has no value for channels {missing}")
+    return np.array([value[ch] for ch in channels])
+
+def criterion_bt(ctx, method, clear_sky_group, fixed_bclr, where):
+    '''(obsBT, modelBT, Bclr, valid) as (location, channel); modelBT = hofx - bias (without BC);
+       valid is False where any of them is missing'''
+    method = str(method).upper()
+    if method not in CRITERION_CLOUD_METHODS:
+        raise ValueError(f"{where}.method must be one of {list(CRITERION_CLOUD_METHODS)}, not {method}"
+                         + (" (S26 combines the observed and model clouds into one CA)"
+                            if method == 'S26' else ''))
+    g = ctx.groups
+    o = ctx.read2d(g['obs']).astype(np.float64)
+    b = ctx.read2d(g['hofx']).astype(np.float64) - ctx.read2d(g['bias'])
+    if method == 'O14':
+        c = ctx.read2d(clear_sky_group).astype(np.float64)
+    else:
+        fixed = {int(k): float(v) for k, v in (fixed_bclr or DEFAULT_FIXED_BCLR).items()}
+        missing = [ch for ch in ctx.channels if ch not in fixed]
+        if missing:
+            raise ValueError(f"{where}.fixed_bclr has no value for channels {missing}")
+        c = np.broadcast_to(np.array([fixed[ch] for ch in ctx.channels])[None, :], o.shape)
+    valid = np.ones(o.shape, dtype=bool)
+    for x in (o, b, c):
+        valid &= np.isfinite(x) & (np.abs(x) < VALID_BT_MAX)
+    return o, b, c, valid
+
 @register_criterion('cloud_consistent')
-def cloud_consistent(ctx, threshold=5.0, clear_bt_group='clearBkgBrightnessTemperaturePredictor',
-                     require_clear_warmest=True):
+def cloud_consistent(ctx, threshold=5.0, method='O14', clear_sky_group=CRITERION_CLEAR_SKY_GROUP,
+                     fixed_bclr=None, require_clear_warmest=True, clear_bt_group=None):
     '''Observation and model agree on the cloud impact: |cld_obs - cld_model| < threshold,
-       cld = max(clearBT - BT, 0); optionally also clearBT >= max(obsBT, modelBT).'''
-    clrBT   = ctx.read2d(clear_bt_group)
-    obsBT   = ctx.read2d(ctx.groups['obs'])
-    modelBT = ctx.read2d(ctx.groups['hofx']) - ctx.read2d(ctx.groups['bias'])
-    cld_obs   = np.maximum(clrBT - obsBT,   0)
-    cld_model = np.maximum(clrBT - modelBT, 0)
-    mask = np.abs(cld_obs - cld_model) < threshold
-    if require_clear_warmest:
-        mask &= clrBT >= np.maximum(obsBT, modelBT)
+       cld = max(Bclr - BT, 0); optionally also Bclr >= max(obsBT, modelBT).
+       threshold: one value or {channel: value}; Bclr follows method (O14 | H16).
+       clear_bt_group is the old name of clear_sky_group.'''
+    if clear_bt_group is not None:
+        clear_sky_group = clear_bt_group
+    o, b, c, valid = criterion_bt(ctx, method, clear_sky_group, fixed_bclr, 'cloud_consistent')
+    thr = per_channel(threshold, ctx.channels, 'cloud_consistent.threshold')
+    with np.errstate(invalid='ignore'):
+        cld_obs   = np.maximum(c - o, 0)
+        cld_model = np.maximum(c - b, 0)
+        mask = valid & (np.abs(cld_obs - cld_model) < thr[None, :])
+        if require_clear_warmest:
+            mask &= c >= np.maximum(o, b)
     return mask
+
+@register_criterion('only_clear_clear')
+def only_clear_clear(ctx, threshold, method='O14', clear_sky_group=CRITERION_CLEAR_SKY_GROUP,
+                     fixed_bclr=None):
+    '''Clear in both observation and model: |obsBT - Bclr| < threshold and
+       |modelBT - Bclr| < threshold. threshold: one value or {channel: value};
+       Bclr follows method (O14 | H16).'''
+    o, b, c, valid = criterion_bt(ctx, method, clear_sky_group, fixed_bclr, 'only_clear_clear')
+    thr = per_channel(threshold, ctx.channels, 'only_clear_clear.threshold')[None, :]
+    with np.errstate(invalid='ignore'):
+        return valid & (np.abs(o - c) < thr) & (np.abs(b - c) < thr)
 
 @register_criterion('variable_range')
 def variable_range(ctx, var, min=None, max=None):
