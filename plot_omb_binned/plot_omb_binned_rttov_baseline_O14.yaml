@@ -43,6 +43,9 @@ bias_correction: false
 bias:
   group: ObsBias
   hofx_includes_bias: true   # true: hofx = H(x) + ObsBias (JEDI default)
+  compare_nobc: false        # with bias_correction: true, also draw O-B without BC
+                             # (dashed, lighter): conditional mean in the line and
+                             # density plots, a second normalized O-B curve (same σ)
   source: file               # bias added for the bias-corrected model BT:
                              #   file    -> obsout <group> (as applied in that run)
                              #   offline -> coefficients of offline_bias_estimate x
