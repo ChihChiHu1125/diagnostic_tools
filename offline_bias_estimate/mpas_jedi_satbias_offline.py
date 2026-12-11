@@ -436,6 +436,58 @@ class ObsoutReader():
                          sP=np.zeros(npred), sPP=np.zeros((npred, npred)), sPd=np.zeros(npred),
                          sd=0.0, sdd=0.0, serr=0.0) for _ in self.channels]
         self.lapse_shift = None                     # set by update_tlapmean
+        self.monitor = []                           # set by set_monitor
+        self.monitor_rows = []                      # (cycle, predictor, channel, n, mean, std)
+
+    def set_monitor(self, names):
+        '''monitor_predictors: per-file mean / std of these predictors over the selected
+           observations ('all': every predictor except constant)'''
+        if names in (None, '', [], False):
+            return
+        if isinstance(names, str) and names.lower() == 'all':
+            names = [p for p in self.predictorNames if p != 'constant']
+        names = [str(n) for n in ([names] if isinstance(names, str) else names)]
+        unknown = [n for n in names if n not in self.predictorNames]
+        if unknown:
+            raise ValueError(f"monitor_predictors {unknown} are not predictor names; "
+                             f"names: {self.predictorNames}")
+        self.monitor = names
+        print(f"Monitor predictors (mean / std over the selected observations): {names}")
+
+    def _monitor_line(self, label, stats):
+        '''print and keep {(name, ch): (n, mean, std)} of one file (or all files)'''
+        for name in self.monitor:
+            parts = []
+            for ch in self.channels:
+                if (name, ch) in stats:
+                    n, m, sd = stats[(name, ch)]
+                    parts.append(f"ch{ch} {m:.4g} / {sd:.4g}")
+                    self.monitor_rows.append((label, name, ch, n, m, sd))
+            print(f"    {name:30s} mean / std: " + ("  ".join(parts) if parts else "no selected obs"),
+                  flush=True)
+
+    def monitor_summary(self):
+        '''mean / std of the monitored predictors over all files (from the sums)'''
+        if not self.monitor:
+            return
+        print("Monitor predictors, all files:")
+        stats = {}
+        for ich, a in enumerate(self.acc):
+            if a['n'] == 0:
+                continue
+            for name in self.monitor:
+                i = self.predictorNames.index(name)
+                m = a['sP'][i]/a['n']
+                stats[(name, self.channels[ich])] = (a['n'], m,
+                                                     np.sqrt(max(a['sPP'][i, i]/a['n'] - m*m, 0.0)))
+        self._monitor_line('all', stats)
+
+    def save_monitor(self, outname):
+        with open(outname, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(['cycle', 'predictor', 'channel', 'n', 'mean', 'std'])
+            writer.writerows(self.monitor_rows)
+        print("Saved predictor statistics to", outname)
 
     def _select(self, fname, f):
         '''(values {key: (nlocs, nchans)}, err, mask) of one open obsout file'''
@@ -473,8 +525,9 @@ class ObsoutReader():
             rows.append(x)
         return np.vstack(rows) if rows else np.zeros((0, int(sel.sum())))
 
-    def add_file(self, fname):
+    def add_file(self, fname, label=None):
         g = self.groups
+        mstats = {}
         t0 = time.time()
         with h5py.File(fname, "r") as f:
             values, err, mask = self._select(fname, f)
@@ -496,10 +549,15 @@ class ObsoutReader():
             a['sd']   += d.sum()
             a['sdd']  += d @ d
             a['serr'] += e.sum()
+            for name in self.monitor:
+                x = P[self.predictorNames.index(name)]
+                mstats[(name, self.channels[ich])] = (x.size, x.mean(), x.std())
         self.nfile = getattr(self, 'nfile', 0) + 1
         print(f"[{time.strftime('%H:%M:%S')}] file {self.nfile}: read {t1 - t0:.1f} s, "
               f"sums {time.time() - t1:.1f} s, kept {int(mask.sum())} of {mask.size} "
               f"(location x channel): {fname}", flush=True)
+        if self.monitor:
+            self._monitor_line(label or fname, mstats)
 
     def update_tlapmean(self, fnames, tlapmean_input, tlapmean_output, instrument):
         # the lapseRate predictor in obsout is (tlapse - tlapmean_input): restore tlapse,
@@ -778,11 +836,12 @@ def find_obsout_files(cfg, fmt):
               + (f" ({cycles[0]} - {cycles[-1]})" if cycles else ""))
     else:
         cycles = build_cycles(cfg['cycles'])
-    fnames, missing = [], []
+    fnames, missing, used = [], [], []
     for c in cycles:
         fname = obsout_path(cfg, fmt, c)
         if os.path.exists(fname):
             fnames.append(fname)
+            used.append(c)
         elif cfg.get('skip_missing', True):
             missing.append(c)
         else:
@@ -790,7 +849,7 @@ def find_obsout_files(cfg, fmt):
     print(f"Found {len(fnames)} obsout files for {len(cycles)} cycles")
     if missing:
         print(f"Warning: no obsout file at {' '.join(missing)}")
-    return fnames
+    return fnames, used
 
 def run_instrument(cfg, instrument):
     print("=================================")
@@ -801,20 +860,26 @@ def run_instrument(cfg, instrument):
     fmt['output_dir'] = output_dir
     os.makedirs(output_dir, exist_ok=True)
 
-    obsout_fnames = find_obsout_files(cfg, fmt)
+    obsout_fnames, obsout_cycles = find_obsout_files(cfg, fmt)
     if not obsout_fnames:
         print(f"Warning: no obsout files for {instrument}, skipped")
         return
     obsout = ObsoutReader(obsout_fnames[0], cfg['groups'], cfg['predictors'], cfg['criteria'],
                           cfg['obs_error_model'])
+    obsout.set_monitor(cfg.get('monitor_predictors'))
     tlapmean = cfg.get('tlapmean') or {}
     if tlapmean.get('update', False):
         tlapmean_input = _none_if_null(tlapmean.get('input'))
         obsout.update_tlapmean(obsout_fnames,
                                tlapmean_input.format(**fmt) if tlapmean_input else None,
                                tlapmean['output'].format(**fmt), instrument)
-    for fname in obsout_fnames:
-        obsout.add_file(fname)
+    for fname, cycle in zip(obsout_fnames, obsout_cycles):
+        obsout.add_file(fname, cycle)
+    obsout.monitor_summary()
+    if obsout.monitor:
+        mname = _none_if_null(out.get('predictor_stats', 'predictor_stats_{instrument}.csv'))
+        if mname:
+            obsout.save_monitor(os.path.join(output_dir, mname.format(**fmt)))
 
     satbias = SatbiasIO(obsout.predictorNames, obsout.channels, cfg['prior_variance'])
     if cfg['satbias_input'] is None:

@@ -77,6 +77,14 @@ predictors:
   - symmetricCloudImpactIR_order_2Predictor
   - symmetricCloudImpactIR_order_3Predictor
 
+# Print, per obsout file and channel, the mean / std of these predictors over the
+# observations used (after data_selection), plus over all files at the end; also
+# written to satbias_output.predictor_stats. Names as the coefficient names above
+# (e.g. thickness_200_50hPa for thickness_200_50hPaPredictor), or all (every
+# predictor except constant); null = off. A normalized predictor such as
+# thickness should be close to mean 0 / std 1 if its mean / std settings are right.
+monitor_predictors: null
+
 # Observation error for R = diag(err^2)
 #   source: file -> obsout error group (groups.err, e.g. EffectiveError)
 #           ramp -> piecewise-linear in the cloud effect CA, parameters per channel below
@@ -119,6 +127,7 @@ satbias_output:
   dir: /home/project/17001770/weather_department/dae/hucc/VarBC_stats/offline_satbias_files/{expname_tag}/coeff
   h5:  satbias_{instrument}.h5
   csv: satbias_{instrument}.csv             # null = no csv
+  predictor_stats: predictor_stats_{instrument}.csv   # monitor_predictors; null = no file
 
 # applied in order and combined with AND; observations with err <= 0 or non-finite are always dropped
 #   qc_pass                                   QC flag == 0
