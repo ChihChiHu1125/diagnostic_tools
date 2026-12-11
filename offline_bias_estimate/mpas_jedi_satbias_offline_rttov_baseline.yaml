@@ -122,14 +122,32 @@ satbias_output:
 
 # applied in order and combined with AND; observations with err <= 0 or non-finite are always dropped
 #   qc_pass                                   QC flag == 0
-#   cloud_consistent   threshold, clear_bt_group, require_clear_warmest
+#   cloud_consistent   threshold, method, clear_sky_group, fixed_bclr, require_clear_warmest
+#                        |max(Bclr - O, 0) - max(Bclr - B, 0)| < threshold
+#                        (+ Bclr >= max(O, B) if require_clear_warmest, default true)
+#   only_clear_clear   threshold, method, clear_sky_group, fixed_bclr
+#                        |O - Bclr| < threshold and |B - Bclr| < threshold
 #   variable_range     var, min, max          e.g. {name: variable_range, var: MetaData/sensorZenithAngle, max: 60}
 #   variable_in        var, values            e.g. {name: variable_in, var: MetaData/cloudType, values: [6]}
+# cloud criteria (independent of obs_error.ca); O, B = hofx - ObsBias are without BC:
+#   threshold        K; one value for all channels, or {channel: K} covering every channel
+#   method           O14: Bclr from the obsout group clear_sky_group
+#                         (default clearBkgBrightnessTemperaturePredictor; ClearSkyHofX also works)
+#                    H16: Bclr = fixed_bclr {channel: K}
+#                         (default {8: 234, 9: 246, 10: 258.8, 13: 292}, must cover every channel)
+#                    S26 is not allowed: these criteria need the observed and model clouds apart
+#   observations with missing O, B or Bclr are not selected
 # new criteria: see register_criterion in mpas_jedi_satbias_offline.py
 data_selection:
   - name: qc_pass
  #- name: cloud_consistent
- #   threshold: 5.0
+ #  method: O14
+ #  clear_sky_group: clearBkgBrightnessTemperaturePredictor
+ #  threshold: {8: 5.0, 9: 5.0, 10: 5.0, 13: 5.0}
+ #- name: only_clear_clear
+ #  method: H16
+ #  fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}
+ #  threshold: {8: 2.0, 9: 2.0, 10: 2.0, 13: 2.0}
 
 # recompute the lapse rate mean from the selected samples (the obsout lapseRate is tlapse - input mean)
 tlapmean:
