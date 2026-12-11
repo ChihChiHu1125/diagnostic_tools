@@ -289,9 +289,10 @@ def offline_settings(cfg):
 
 
 def offline_path(cfg, template, experiment):
-    """placeholders {root} {experiment} {lead} and the keys under `templates`"""
+    """placeholders {root} {experiment} {lead} {cycle} and the keys under `templates`"""
     return str(template).format(root=cfg.get("root", ""), experiment=experiment,
-                                lead=cfg.get("lead", 0), **dict(cfg.get("templates") or {}))
+                                lead=cfg.get("lead", 0), cycle=cfg.get("_cycle", ""),
+                                **dict(cfg.get("templates") or {}))
 
 
 def read_satbias(path):
@@ -449,9 +450,9 @@ def offline_text(cfg):
     return f"offline β ({os.path.basename(str(o['satbias']))}) × predictors ({', '.join(names)}){tl}"
 
 
-@register_bias_source("offline", offline_text)
-def _bias_offline(f, path, cfg):
-    """sum_k beta_k * p_k with offline_bias_estimate coefficients (bias.offline)"""
+def offline_terms(f, cfg):
+    """[(coefficient name, beta_k * p_k as (nlocs, nchans) in obsout channel order)] with
+    the coefficients of bias.offline (experiment / cycle from cfg _experiment / _cycle)"""
     sb, chans, beta, preds, shift = offline_check(cfg, cfg.get("_experiment", ""), [])
     chan_list = [int(c) for c in f["Channel"][:]]
     nch = len(chan_list)
@@ -475,10 +476,14 @@ def _bias_offline(f, path, cfg):
             values["lapseRate"] = t
             if "lapseRate_order_2" in values:
                 values["lapseRate_order_2"] = t ** 2
-    bias = np.zeros_like(values[preds[0][0]]) if preds else None
-    for name, _ in preds:
-        bias = bias + values[name] * coef(name)[None, :]
-    return bias
+    return [(name, values[name] * coef(name)[None, :]) for name, _ in preds]
+
+
+@register_bias_source("offline", offline_text)
+def _bias_offline(f, path, cfg):
+    """sum_k beta_k * p_k with offline_bias_estimate coefficients (bias.offline)"""
+    terms = offline_terms(f, cfg)
+    return sum(t for _, t in terms) if terms else None
 
 
 def bias_settings(cfg):
@@ -776,6 +781,7 @@ def collect(cfg, exp, cycles, channels, filters, need, dens=None, nspec=None, no
                 continue
             raise FileNotFoundError(path)
         t0 = time.time()
+        cfg["_cycle"] = cyc                        # e.g. {cycle} in bias.offline.satbias
         data = read_file(path, channels, cfg, need)
         t1 = time.time()
         for ch, d in data.items():
@@ -1798,7 +1804,7 @@ def main():
     bc, _, _, bsource = bias_settings(cfg)
     if bc and bsource == "offline" and not (cfg.get("input", {}) or {}).get("from_table"):
         for exp in exps:                         # check the satbias files before reading
-            offline_check(cfg, exp["name"], channels)
+            offline_check(dict(cfg, _cycle=cycles[0]), exp["name"], channels)
     if ctxt:
         print(ctxt)
 

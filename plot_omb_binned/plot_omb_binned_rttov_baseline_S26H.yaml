@@ -52,7 +52,7 @@ bias:
                              #              predictors of the obsout file (bias.offline)
                              # (new sources: @register_bias_source in plot_omb_binned.py)
   # offline:                 # only for source: offline
-  #   # satbias h5 written by offline_bias_estimate; placeholders {root} {experiment}
+  #   # satbias h5 written by offline_bias_estimate; placeholders {root} {experiment} {cycle}
   #   # {lead} and the keys under `templates`
   #   satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_alldata/satbias_ahi-cld_himawari9.h5
   #   # same syntax (and coefficient names) as `predictors` in the offline yaml; left
