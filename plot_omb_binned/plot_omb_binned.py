@@ -15,7 +15,7 @@ ClearSkyHofX groups of brightnessTemperature), many cycles, one or more experime
 Statistics are accumulated bin by bin per file (count, sum, sum of squares), so the
 memory use does not grow with the number of cycles.
 
-Output (<tag> = BC|noBC_<first cycle>-<last cycle>_<lead>hr):
+Output (<tag> = BC|noBC|BC-<source tag>_<first cycle>-<last cycle>_<lead>hr):
   <prefix>_OmB-vs-<xvar>_<tag>.<fmt>   rows = experiments, columns = channels
   <prefix>_OmB-vs-<xvar>_<tag>.txt     the binned numbers behind the figure (and the
                                        fitted error model, if any)
@@ -239,10 +239,12 @@ def normalize_experiments(cfg):
 # Model BT without bias correction (raw) always removes the bias already in the file:
 #   raw = hofx - <bias.group>  if bias.hofx_includes_bias, else hofx.
 # The bias-corrected model BT adds the bias of bias.source to raw:
-#   file -> the file's <bias.group> (as applied in the run that wrote the obsout)
-# New sources (e.g. a bias recomputed from the *Predictor groups of the file with
-# coefficients from offline_bias_estimate) -> add a function with @register_bias_source.
-BIAS_SOURCES = {}   # name -> (func(f, path, cfg) -> (nlocs, nchans) bias or None, text)
+#   file    -> the file's <bias.group> (as applied in the run that wrote the obsout)
+#   offline -> coefficients of offline_bias_estimate (satbias h5) x predictors of the
+#              file (bias.offline; file names BC-<bias.offline.tag, default offline>)
+# New sources -> add a function with @register_bias_source.
+BIAS_SOURCES = {}   # name -> (func(f, path, cfg) -> (nlocs, nchans) bias or None,
+#                              text: str with {group} or func(cfg) -> str)
 
 
 def register_bias_source(name, text):
@@ -263,6 +265,220 @@ def _bias_file(f, path, cfg):
     return _read_group(f, bias_settings(cfg)[1])
 
 
+# ---- bias.source: offline ---------------------------------------------------
+# bias = sum_k beta_k(channel) * p_k, with beta from a satbias h5 written by
+# offline_bias_estimate (BiasCoefficients/<name>) and the predictors p_k from the obsout
+# file. bias.offline.predictors has the syntax of offline_bias_estimate's `predictors`:
+#   constantPredictor | lapseRate | MetaData/sensorZenithAngle    (group or variable path)
+#   {var: ..., name: ...}
+#   {compute: ca, method, s26_bclr, clear_sky_group, fixed_bclr, power, name}
+# and gives the same coefficient names. Left out: every coefficient of the satbias file,
+# read from the obsout group <name>Predictor.
+_OFFLINE_CACHE = {}
+_OFFLINE_WARNED = set()
+
+
+def offline_settings(cfg):
+    o = (cfg.get("bias", {}) or {}).get("offline") or {}
+    if not o.get("satbias"):
+        raise KeyError("bias.source: offline needs bias.offline.satbias (the satbias h5 "
+                       "written by offline_bias_estimate)")
+    return o
+
+
+def offline_path(cfg, template, experiment):
+    """placeholders {root} {experiment} {lead} and the keys under `templates`"""
+    return str(template).format(root=cfg.get("root", ""), experiment=experiment,
+                                lead=cfg.get("lead", 0), **dict(cfg.get("templates") or {}))
+
+
+def read_satbias(path):
+    """(channels, {coefficient name: beta per channel}) of a satbias h5, read once"""
+    if path not in _OFFLINE_CACHE:
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"bias.offline.satbias: no file {path}")
+        with h5py.File(path, "r") as f:
+            chans = [int(c) for c in f["Channel"][:]]
+            beta = {k: np.asarray(f["BiasCoefficients"][k][0, :], dtype=np.float64)
+                    for k in f["BiasCoefficients"]}
+        _OFFLINE_CACHE[path] = (chans, beta)
+        print(f"offline bias coefficients from {path}: {', '.join(beta)}")
+    return _OFFLINE_CACHE[path]
+
+
+def read_tlapmean(path):
+    """{channel: tlapmean} from lines '<instrument> <channel> <value>'; {} if no file"""
+    out = {}
+    if path and os.path.isfile(path):
+        with open(path) as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 3:
+                    out[int(p[1])] = float(p[2])
+    elif path:
+        print(f"WARNING: tlapmean file {path} not found, taken as 0")
+    return out
+
+
+def _offline_var_name(var):
+    base = var.rstrip("/").split("/")[-1]
+    return base[:-len("Predictor")] if base.endswith("Predictor") and base != "Predictor" else base
+
+
+def _offline_ca_bclr(p):
+    """(method, bclr source) of a computed CA predictor (as ca.method / ca.s26_bclr)"""
+    m = str(p.get("method", "O14")).upper()
+    if m not in CA_METHODS:
+        raise ValueError(f"bias.offline.predictors: ca method must be one of "
+                         f"{list(CA_METHODS)}, not {m}")
+    if m == "O14":
+        return m, "clear_sky_hofx"
+    if m == "H16":
+        return m, "fixed"
+    s = str(p.get("s26_bclr", "clear_sky_hofx")).lower()
+    if s not in ("clear_sky_hofx", "fixed"):
+        raise ValueError(f"bias.offline.predictors: s26_bclr must be clear_sky_hofx or fixed, not {s}")
+    return m, s
+
+
+def offline_predictors(cfg, coef_names):
+    """[(coefficient name, source)]; source = obsout variable (str) or ('ca', params)"""
+    spec = offline_settings(cfg).get("predictors")
+    if spec is None:
+        return [(n, n + "Predictor") for n in coef_names]
+    out = []
+    for item in spec:
+        if isinstance(item, dict) and "compute" in item:
+            p = dict(item)
+            kind = str(p.pop("compute")).lower()
+            name = p.pop("name", None)
+            if kind != "ca":
+                raise ValueError(f"bias.offline.predictors: unknown computed predictor '{kind}' "
+                                 "(available: ca)")
+            m, bclr = _offline_ca_bclr(p)
+            power = int(p.get("power", 1))
+            if name is None:
+                name = (f"ca_{m}" + ("_fixedBclr" if m == "S26" and bclr == "fixed" else "")
+                        + (f"_order_{power}" if power != 1 else ""))
+            out.append((str(name), ("ca", p)))
+        elif isinstance(item, dict):
+            var = str(item["var"])
+            out.append((str(item.get("name") or _offline_var_name(var)), var))
+        else:
+            out.append((_offline_var_name(str(item)), str(item)))
+    names = [n for n, _ in out]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        raise ValueError(f"bias.offline.predictors: names {dup} appear more than once; set `name`")
+    return out
+
+
+def _offline_read_var(f, var, nch):
+    """(nlocs, nchans) values of an obsout group (its first variable) or variable path"""
+    if var not in f and var + "Predictor" in f:
+        var += "Predictor"
+    if var not in f:
+        raise KeyError(f"bias.offline predictor {var} not in {f.filename}")
+    obj = f[var]
+    if isinstance(obj, h5py.Group):
+        obj = obj[list(obj.keys())[0]]
+    v = np.asarray(obj[...], dtype=np.float64)
+    if v.ndim == 1:
+        v = np.broadcast_to(v[:, None], (v.shape[0], nch))
+    return np.where(_ok(v), v, np.nan)
+
+
+def _offline_ca(f, p, cfg, chan_list):
+    """computed CA predictor, from O, B = raw model BT and Bclr (as offline_bias_estimate)"""
+    m, bclr = _offline_ca_bclr(p)
+    _, group, incl, _ = bias_settings(cfg)
+    o = _read_group(f, "ObsValue")
+    b = _read_group(f, "hofx")
+    bias = _read_group(f, group)
+    if incl and bias is not None:
+        b = b - bias
+    if bclr == "clear_sky_hofx":
+        c = _read_group(f, p.get("clear_sky_group", "ClearSkyHofX"))
+        if c is None:
+            raise KeyError(f"{p.get('clear_sky_group', 'ClearSkyHofX')} (clear-sky BT) not in "
+                           f"{f.filename}")
+    else:
+        fixed = {int(k): float(v) for k, v in (p.get("fixed_bclr") or DEFAULT_FIXED_BCLR).items()}
+        c = np.array([fixed.get(ch, np.nan) for ch in chan_list])[None, :]
+    o, b, c = (np.where(_ok(a), a, np.nan) for a in (o, b, c))
+    return compute_ca(b, o, c, m) ** int(p.get("power", 1))
+
+
+def offline_check(cfg, experiment, channels):
+    """satbias path, coefficients and lapseRate shift for one experiment; checks that
+    every predictor has a coefficient and every plotted channel is in the satbias file"""
+    o = offline_settings(cfg)
+    path = offline_path(cfg, o["satbias"], experiment)
+    chans, beta = read_satbias(path)
+    preds = offline_predictors(cfg, list(beta))
+    missing = [n for n, _ in preds if n not in beta]
+    if missing:
+        raise KeyError(f"bias.offline: no coefficients for predictors {missing} in {path} "
+                       f"(has {list(beta)})")
+    unused = [k for k in beta if k not in [n for n, _ in preds]]
+    if unused and (path, "unused") not in _OFFLINE_WARNED:
+        _OFFLINE_WARNED.add((path, "unused"))
+        print(f"WARNING: coefficients {unused} of {path} not used (not in bias.offline.predictors)")
+    nochan = [ch for ch in channels if ch not in chans]
+    if nochan:
+        raise KeyError(f"bias.offline: channels {nochan} not in {path} (has {chans})")
+    tl = o.get("tlapmean") or {}
+    shift = None
+    if tl.get("output"):
+        names = [n for n, _ in preds]
+        if "lapseRate_order_2" in names and "lapseRate" not in names:
+            raise KeyError("bias.offline.tlapmean: lapseRate_order_2 needs lapseRate in predictors")
+        tin = read_tlapmean(offline_path(cfg, tl["input"], experiment) if tl.get("input") else None)
+        tout = read_tlapmean(offline_path(cfg, tl["output"], experiment))
+        shift = {ch: tin.get(ch, 0.0) - tout.get(ch, 0.0) for ch in chans}
+    return path, chans, beta, preds, shift
+
+
+def offline_text(cfg):
+    o = offline_settings(cfg)
+    names = [n for n, _ in offline_predictors(cfg, [])] if o.get("predictors") is not None \
+        else ["all in file"]
+    tl = ", tlapmean updated" if (o.get("tlapmean") or {}).get("output") else ""
+    return f"offline β ({os.path.basename(str(o['satbias']))}) × predictors ({', '.join(names)}){tl}"
+
+
+@register_bias_source("offline", offline_text)
+def _bias_offline(f, path, cfg):
+    """sum_k beta_k * p_k with offline_bias_estimate coefficients (bias.offline)"""
+    sb, chans, beta, preds, shift = offline_check(cfg, cfg.get("_experiment", ""), [])
+    chan_list = [int(c) for c in f["Channel"][:]]
+    nch = len(chan_list)
+    idx = [chans.index(ch) if ch in chans else None for ch in chan_list]
+
+    def coef(name):     # per obsout channel; NaN for channels not in the satbias file
+        return np.array([beta[name][j] if j is not None else np.nan for j in idx])
+
+    values = {}
+    for name, src in preds:
+        if isinstance(src, tuple):
+            values[name] = _offline_ca(f, src[1], cfg, chan_list)
+        else:
+            values[name] = _offline_read_var(f, src, nch)
+    if shift is not None:
+        # obsout lapseRate = tlapse - tlapmean input; the coefficients were fitted with
+        # tlapse - tlapmean output (tlapmean.update of offline_bias_estimate)
+        s = np.array([shift.get(ch, 0.0) for ch in chan_list])[None, :]
+        if "lapseRate" in values:
+            t = values["lapseRate"] + s
+            values["lapseRate"] = t
+            if "lapseRate_order_2" in values:
+                values["lapseRate_order_2"] = t ** 2
+    bias = np.zeros_like(values[preds[0][0]]) if preds else None
+    for name, _ in preds:
+        bias = bias + values[name] * coef(name)[None, :]
+    return bias
+
+
 def bias_settings(cfg):
     """(bias_correction, file bias group, hofx_includes_bias, bias source)"""
     b = cfg.get("bias", {}) or {}
@@ -281,8 +497,11 @@ def bias_text(cfg):
     if source == "file":
         return f"model BT bias-corrected ({'hofx' if incl else 'hofx + ' + group})", "BC"
     raw = f"hofx − {group}" if incl else "hofx"
-    btxt = BIAS_SOURCES[source][1].format(group=group)
-    return f"model BT bias-corrected ({raw} + bias from {btxt})", f"BC-{source}"
+    text = BIAS_SOURCES[source][1]
+    btxt = text(cfg) if callable(text) else text.format(group=group)
+    tag = (cfg.get("bias", {}) or {}).get(source, {}) or {}
+    tag = tag.get("tag", source) if isinstance(tag, dict) else source
+    return f"model BT bias-corrected ({raw} + bias from {btxt})", f"BC-{tag}"
 
 
 DEFAULT_FIXED_BCLR = {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}   # K (btlim of SymmCldImpact)
@@ -510,6 +729,7 @@ def accumulate_nomb(nacc, nspec, omb, err, mask):
 def collect(cfg, exp, cycles, channels, filters, need, dens=None, nspec=None):
     """{ch: {filter: acc}} for one experiment over all cycles (+ {ch: dacc} for the
     density plot if dens, {ch: nacc} for the normalized O-B histogram if nspec)"""
+    cfg = dict(cfg, _experiment=exp["name"])      # e.g. {experiment} in bias.offline paths
     templates = dict(cfg.get("templates", {}) or {})
     xvar = cfg["x"]["var"]
     edges = {ch: x_edges(cfg, ch) for ch in channels}
@@ -1461,6 +1681,10 @@ def main():
     exps = normalize_experiments(cfg)
     btxt, btag = bias_text(cfg)
     print(f"cycles requested: {len(cycles)} ({cycles[0]} -> {cycles[-1]})\n{btxt}")
+    bc, _, _, bsource = bias_settings(cfg)
+    if bc and bsource == "offline" and not (cfg.get("input", {}) or {}).get("from_table"):
+        for exp in exps:                         # check the satbias files before reading
+            offline_check(cfg, exp["name"], channels)
     if ctxt:
         print(ctxt)
 

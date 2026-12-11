@@ -44,9 +44,22 @@ bias:
   group: ObsBias
   hofx_includes_bias: true   # true: hofx = H(x) + ObsBias (JEDI default)
   source: file               # bias added for the bias-corrected model BT:
-                             #   file -> obsout <group> (as applied in that run)
-                             # (new sources, e.g. offline coefficients x predictors:
-                             #  @register_bias_source in plot_omb_binned.py)
+                             #   file    -> obsout <group> (as applied in that run)
+                             #   offline -> coefficients of offline_bias_estimate x
+                             #              predictors of the obsout file (bias.offline)
+                             # (new sources: @register_bias_source in plot_omb_binned.py)
+  # offline:                 # only for source: offline
+  #   # satbias h5 written by offline_bias_estimate; placeholders {root} {experiment}
+  #   # {lead} and the keys under `templates`
+  #   satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_alldata/satbias_ahi-cld_himawari9.h5
+  #   # same syntax (and coefficient names) as `predictors` in the offline yaml; left
+  #   # out -> every coefficient of the satbias file from the obsout group <name>Predictor
+  #   predictors:
+  #     - constantPredictor
+  #   # - {compute: ca, method: H16, fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}}
+  #   # only if the offline run had tlapmean.update: true (its input and output files)
+  #   tlapmean: {input: null, output: null}
+  #   tag: offline             # file names get BC-<tag>
 clear_sky_group: ClearSkyHofX
 
 # Cloud effect CA (B, O, Bclr all WITHOUT bias correction; only BT colder than Bclr counts)
