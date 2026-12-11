@@ -59,6 +59,7 @@ Usage:
 import copy
 import os
 import sys
+import time
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -726,9 +727,10 @@ def accumulate_nomb(nacc, nspec, omb, err, mask):
     nacc["ss"] += (z * z).sum()
 
 
-def collect(cfg, exp, cycles, channels, filters, need, dens=None, nspec=None):
+def collect(cfg, exp, cycles, channels, filters, need, dens=None, nspec=None, note=""):
     """{ch: {filter: acc}} for one experiment over all cycles (+ {ch: dacc} for the
-    density plot if dens, {ch: nacc} for the normalized O-B histogram if nspec)"""
+    density plot if dens, {ch: nacc} for the normalized O-B histogram if nspec);
+    one log line per file (time stamp, read / binning seconds; note added to it)"""
     cfg = dict(cfg, _experiment=exp["name"])      # e.g. {experiment} in bias.offline paths
     templates = dict(cfg.get("templates", {}) or {})
     xvar = cfg["x"]["var"]
@@ -751,7 +753,10 @@ def collect(cfg, exp, cycles, channels, filters, need, dens=None, nspec=None):
                 missing.append(cyc)
                 continue
             raise FileNotFoundError(path)
-        for ch, d in read_file(path, channels, cfg, need).items():
+        t0 = time.time()
+        data = read_file(path, channels, cfg, need)
+        t1 = time.time()
+        for ch, d in data.items():
             x = get_var(d, xvar)
             e = edges[ch]
             inside = np.isfinite(x) & (x >= e[0]) & (x <= e[-1])
@@ -765,6 +770,10 @@ def collect(cfg, exp, cycles, channels, filters, need, dens=None, nspec=None):
                 if nacc is not None and fn == nspec["filter"]:
                     accumulate_nomb(nacc[ch], nspec, omb, nomb_sigma(nspec, d, x, ch), m)
         used.append(cyc)
+        nvalid = sum(d["obs"].size for d in data.values())
+        print(f"[{time.strftime('%H:%M:%S')}] [{exp['label']}]{note} file {len(used)}: "
+              f"read {t1 - t0:.1f} s, bins {time.time() - t1:.1f} s, valid {nvalid} "
+              f"(location x channel): {path}", flush=True)
     print(f"[{exp['label']}] cycles used: {len(used)}, missing: {len(missing)}")
     if missing:
         print(f"[{exp['label']}]   missing: {' '.join(missing)}")
@@ -1758,7 +1767,7 @@ def main():
                     print(f"WARNING: [{exp['label']}] no fitted ramp for ch{bad}: "
                           "normalized O-B left empty there")
                 nres[exp["label"]] = collect(cfg, exp, cycles, channels, filters, need,
-                                             None, ns)[4]
+                                             None, ns, note=" pass 2")[4]
         if dens and ocfg.get("table", True):
             save_density(f"{dbase}.npz", dres, dens, exps, channels)
             print(f"saved {dbase}.npz")
@@ -1801,4 +1810,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # print each line at once, also when the output goes to a file, a pipe or a batch log
+    sys.stdout.reconfigure(line_buffering=True)
     main()
