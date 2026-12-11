@@ -73,6 +73,7 @@ data_selection:
 #   (auto_pct percentile of the panels of the group, symmetric for O-B and terms)
 #     bt_range:   [lo, hi] K           model / observed BT (shared by the three panels)
 #     omb_range:  half width K         O-B before / after
+#     dabs_range: half width K         |O-B after| - |O-B before| (3rd O-B panel)
 #     term_range: half width K         beta*p and total correction
 #     pred_range: {<name>: [lo, hi]}   predictor value p, per predictor (and channel)
 # ---------------------------------------------------------------------------
@@ -85,10 +86,12 @@ plot:
   auto_pct: 99
   # bt_range: {8: [200, 250], 9: [200, 260], 10: [200, 270], 13: [190, 305]}
   # omb_range: {8: 10, 9: 10, 10: 10, 13: 20}
+  # dabs_range: 2.0
   # term_range: 2.0
   # pred_range: {thickness_200_50hPa: [-3, 3], thickness_850_300hPa: [-3, 3]}
   cmap_bt: turbo
   cmap_diff: RdBu_r
+  # cmap_dabs: RdBu_r        # |O-B after| - |O-B before|: blue = smaller after BC
   cmap_pred: viridis
 
 output:

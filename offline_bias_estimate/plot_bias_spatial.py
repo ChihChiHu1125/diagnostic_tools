@@ -6,6 +6,8 @@ Rows = channels; per cycle three figures:
   <prefix>_BT_<tag>_<cycle>      model BT before BC | model BT after BC | observed BT
                                  (one colour range per channel)
   <prefix>_OmB_<tag>_<cycle>     O-B before BC | O-B after BC (one colour range per channel)
+                                 | |O-B after| - |O-B before| (own range; < 0: BC brought
+                                 the model closer to the observation)
   <prefix>_term-<name>_<tag>_<cycle>   one figure per predictor <name>:
                                  O-B before BC | predictor value p | beta * p | total
                                  correction (beta * p and total share one colour range)
@@ -300,6 +302,18 @@ def main():
     OMB = ("omb", True, "omb_range", pcfg.get("cmap_diff", "RdBu_r"))
     TERM = ("term", True, "term_range", pcfg.get("cmap_diff", "RdBu_r"))
     OMB3 = ("omb3", True, "omb_range", pcfg.get("cmap_diff", "RdBu_r"))
+    DABS = ("dabs", True, "dabs_range", pcfg.get("cmap_dabs", "RdBu_r"))
+
+    def dabs(d):
+        return np.abs(d["obs"] - d["bc"]) - np.abs(d["obs"] - d["raw"])
+
+    def dabs_label(d):
+        x = dabs(d)
+        x = x[np.isfinite(x)]
+        if x.size == 0:
+            return "|O−B after| − |O−B before|"
+        return (f"|O−B after|−|O−B before| ({np.mean(x < 0):.0%} smaller, "
+                f"{np.mean(x > 0):.0%} larger)")
     for cycle in cycles:
         data, path = read_cycle(cfg, cycle, channels, criteria, groups)
         print(f"cycle {cycle}: {path}")
@@ -313,8 +327,10 @@ def main():
                 f"{head}\nmodel and observed BT", pcfg, carto)),
             "OmB": (figure(data, channels, {ch: [
                 ("O−B before BC", lambda d: d["obs"] - d["raw"], OMB),
-                ("O−B after BC", lambda d: d["obs"] - d["bc"], OMB)] for ch in channels},
-                f"{head}\nO−B before and after bias correction", pcfg, carto)),
+                ("O−B after BC", lambda d: d["obs"] - d["bc"], OMB),
+                (dabs_label(data[ch]), dabs, DABS)] for ch in channels},
+                f"{head}\nO−B before and after bias correction;  |O−B after| − |O−B before| "
+                f"< 0 (blue): |O−B| smaller after BC", pcfg, carto)),
         }
         names = [n for n, _ in data[channels[0]]["terms"]]
         note = "β·p is added to the model BT; O−B after = O−B before − total"
