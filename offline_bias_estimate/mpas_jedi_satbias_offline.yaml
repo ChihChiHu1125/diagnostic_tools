@@ -98,6 +98,16 @@ predictors:
 # thickness should be close to mean 0 / std 1 if its mean / std settings are right.
 monitor_predictors: null
 
+# Correction curve of predictors with powers (<name>, <name>_order_2, ...; <name> itself
+# needed), e.g. ModelCldImpact + _order_2 + _order_3: per channel sum beta_k p^k vs p with the
+# new coefficients (dashed: satbias_input), the binned mean of O-B minus the other predictors'
+# correction (what this group fits; unweighted) and the histogram of p (grey, log).
+correction_curve:
+  file: correction_curve_{group}_{instrument}.png   # in satbias_output.dir; null = off
+  bin_width: null          # p bin width; a number, {group: number}, or null = about 40 bins
+                           # over the p range of the first file (0.5-99.9 %)
+  min_count: 20            # binned O-B shown for bins with at least this many observations
+
 # Observation error for R = diag(err^2)
 #   source: file -> obsout error group (groups.err, e.g. EffectiveError)
 #           ramp -> piecewise-linear in the cloud effect CA, parameters per channel below

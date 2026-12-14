@@ -401,6 +401,16 @@ def computed_text(kind, params):
         return txt + (f" ^ {p}" if p != 1 else "") + " [computed]"
     return f"{kind}({params}) [computed]"
 
+def order_groups(names):
+    '''[(base, [(index, name, order)])]: names that differ only in a trailing _order_<N> (the
+       UFO / VarBC naming of powers) form one group, sorted by order'''
+    groups = {}
+    for k, n in enumerate(names):
+        m = re.fullmatch(r"(.+)_order_(\d+)", n)
+        base, order = (m.group(1), int(m.group(2))) if m else (n, 1)
+        groups.setdefault(base, []).append((k, n, order))
+    return [(b, sorted(v, key=lambda t: t[2])) for b, v in groups.items()]
+
 def resolve_predictors(spec, fname):
     '''[(coefficient name, source)] from the `predictors` list of the YAML; source is an
        obsout variable (str) or a computed predictor (kind, params)'''
@@ -497,6 +507,51 @@ class ObsoutReader():
         self.lapse_shift = None                     # set by update_tlapmean
         self.monitor = []                           # set by set_monitor
         self.monitor_rows = []                      # (cycle, predictor, channel, n, mean, std)
+        self.curves = []                            # set by set_curves
+
+    def set_curves(self, spec):
+        '''correction_curve: for predictors with powers (<name>, <name>_order_2, ...), keep per
+           (group, channel) and bin of p: n, sum d, sum P (all predictors), so that after the
+           solution the binned mean of d - (correction of the other predictors) is known'''
+        spec = spec or {}
+        if _none_if_null(spec.get('file', 'correction_curve_{group}_{instrument}.png')) is None:
+            return
+        self.curve_width = spec.get('bin_width')        # None, number or {group: number}
+        for base, members in order_groups(self.predictorNames):
+            if len(members) < 2:
+                continue
+            if members[0][2] != 1:
+                print(f"Note: correction curve of {base} needs {base} itself (order 1); skipped")
+                continue
+            self.curves.append((base, members))
+        if self.curves:
+            print("Correction curves (sum beta_k p^k vs p) for: " +
+                  ", ".join(f"{b} {[o for _, _, o in m]}" for b, m in self.curves))
+        # (group, channel index) -> {'w': bin width, 'bins': {key: [n, sum d, sum P]},
+        #                            'lo', 'hi': p range}
+        self.curve_acc = {}
+
+    def _curve_add(self, P, d, ich):
+        for base, members in self.curves:
+            x = P[members[0][0]]
+            st = self.curve_acc.get((base, ich))
+            if st is None:
+                w = self.curve_width
+                w = w.get(base) if isinstance(w, dict) else w
+                if w is None:                       # auto: about 40 bins over the first file
+                    lo, hi = np.percentile(x, [0.5, 99.9])
+                    if not hi > lo:                 # e.g. mostly clear (p = 0): full range
+                        lo, hi = x.min(), x.max()
+                    w = (hi - lo)/40.0 if hi > lo else (abs(hi) or 1.0)/40.0
+                st = self.curve_acc[(base, ich)] = dict(w=float(w), bins={}, lo=np.inf, hi=-np.inf)
+            st['lo'], st['hi'] = min(st['lo'], x.min()), max(st['hi'], x.max())
+            keys, inv = np.unique(np.floor(x/st['w']).astype(np.int64), return_inverse=True)
+            n = np.bincount(inv)
+            sd = np.bincount(inv, weights=d)
+            sP = np.vstack([np.bincount(inv, weights=row) for row in P])
+            for j, k in enumerate(keys):
+                b = st['bins'].setdefault(int(k), [0, 0.0, np.zeros(P.shape[0])])
+                b[0] += int(n[j]); b[1] += sd[j]; b[2] += sP[:, j]
 
     def set_monitor(self, names):
         '''monitor_predictors: per-file mean / std of these predictors over the selected
@@ -608,6 +663,8 @@ class ObsoutReader():
             a['sd']   += d.sum()
             a['sdd']  += d @ d
             a['serr'] += e.sum()
+            if self.curves:
+                self._curve_add(P, d, ich)
             for name in self.monitor:
                 x = P[self.predictorNames.index(name)]
                 mstats[(name, self.channels[ich])] = (x.size, x.mean(), x.std())
@@ -832,6 +889,69 @@ class MPAS_JEDI_BiasCorrection():
 
 
 # =========================================================
+# correction curves
+# =========================================================
+def plot_correction_curves(obsout, results, beta0, outname, instrument, min_count=20):
+    '''per predictor group with powers, one figure, a panel per channel: sum beta_k p^k vs p
+       (new coefficients; dashed: the satbias_input ones), the binned mean of the O-B part this
+       group has to fit (d minus the other predictors' correction), and the histogram of p'''
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    for base, members in obsout.curves:
+        idx = [k for k, _, _ in members]
+        orders = [o for _, _, o in members]
+        chans = [ich for ich in range(len(obsout.channels)) if (base, ich) in obsout.curve_acc]
+        if not chans:
+            continue
+        ncol = min(4, len(chans))
+        nrow = int(np.ceil(len(chans)/ncol))
+        fig, axes = plt.subplots(nrow, ncol, figsize=(4.4*ncol, 3.6*nrow), squeeze=False)
+        for ax in axes.flat[len(chans):]:
+            ax.set_visible(False)
+        for ax, ich in zip(axes.flat, chans):
+            st = obsout.curve_acc[(base, ich)]
+            beta = np.asarray(results[ich]['beta'])
+            other = [j for j in range(len(beta)) if j not in idx]
+            keys = sorted(st['bins'])
+            n = np.array([st['bins'][k][0] for k in keys])
+            centre = (np.array(keys) + 0.5)*st['w']
+            target = np.array([(st['bins'][k][1] - beta[other] @ st['bins'][k][2][other])/st['bins'][k][0]
+                               for k in keys])
+            ax2 = ax.twinx()
+            ax2.bar(centre, n, width=st['w'], color='0.85', zorder=0)
+            ax2.set_yscale('log')
+            ax2.set_ylabel('count (log)', fontsize=7, color='0.5')
+            ax2.tick_params(labelsize=7, colors='0.5')
+            ax.set_zorder(ax2.get_zorder() + 1)
+            ax.patch.set_visible(False)
+            p = np.linspace(st['lo'], st['hi'], 400)
+            curve = lambda b: sum(b[k]*p**o for k, o in zip(idx, orders))
+            ok = n >= min_count
+            ax.plot(centre[ok], target[ok], 'o', ms=3, color='C1',
+                    label=f'binned mean O−B − other predictors (n ≥ {min_count})')
+            ax.plot(p, curve(beta), '-', color='C0', lw=1.8, label='Σ β·p^k (new)')
+            if beta0 is not None:
+                ax.plot(p, curve(np.asarray(beta0[ich])), '--', color='C0', lw=1.2, alpha=0.6,
+                        label='Σ β·p^k (satbias_input)')
+            ax.axhline(0, color='k', lw=0.5)
+            ax.set_xlim(st['lo'], st['hi'])
+            ax.set_title(f"ch{obsout.channels[ich]}  N={int(n.sum()):,}", fontsize=9)
+            ax.set_xlabel(base, fontsize=8)
+            ax.set_ylabel('correction [K]', fontsize=8)
+            ax.tick_params(labelsize=7)
+        axes.flat[0].legend(fontsize=6.5, loc='best')
+        fig.suptitle(f"{instrument}: correction of {base} (orders {orders}) = "
+                     + " + ".join(f"β{o}·p" + (f"^{o}" if o != 1 else "") for o in orders)
+                     + " vs p; grey: histogram of p", fontsize=10)
+        fig.tight_layout()
+        fname = outname.replace('{group}', base)
+        fig.savefig(fname, dpi=130)
+        plt.close(fig)
+        print("Saved correction curve to", fname)
+
+
+# =========================================================
 # driver
 # =========================================================
 def _none_if_null(value):
@@ -934,6 +1054,8 @@ def run_instrument(cfg, instrument):
     obsout = ObsoutReader(obsout_fnames[0], cfg['groups'], cfg['predictors'], cfg['criteria'],
                           cfg['obs_error_model'])
     obsout.set_monitor(cfg.get('monitor_predictors'))
+    ccfg = cfg.get('correction_curve') or {}
+    obsout.set_curves(ccfg)
     tlapmean = cfg.get('tlapmean') or {}
     if tlapmean.get('update', False):
         tlapmean_input = _none_if_null(tlapmean.get('input'))
@@ -959,8 +1081,17 @@ def run_instrument(cfg, instrument):
             print(f"Warning: {satbias_input} not exist, start from zero beta with prior_variance",
                   cfg['prior_variance'])
 
+    beta0 = None
+    if cfg['satbias_input'] is not None and os.path.exists(cfg['satbias_input'].format(**fmt)):
+        beta0 = [satbias.getBeta(ich) for ich in range(len(obsout.channels))]
     bc = MPAS_JEDI_BiasCorrection(obsout, satbias)
     bc.update()
+    if obsout.curves:
+        cname = ccfg.get('file', 'correction_curve_{group}_{instrument}.png')
+        fmt_c = dict(fmt, group='{group}')
+        plot_correction_curves(obsout, bc.results, beta0,
+                               os.path.join(output_dir, cname.format(**fmt_c)), instrument,
+                               int(ccfg.get('min_count', 20)))
     bc.save(os.path.join(output_dir, out.get('h5', 'satbias_{instrument}.h5').format(**fmt)))
     csv_name = _none_if_null(out.get('csv'))
     if csv_name:
