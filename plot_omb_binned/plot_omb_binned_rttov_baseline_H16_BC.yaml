@@ -52,13 +52,16 @@ bias:
   offline:                 # only for source: offline
   #   # satbias h5 written by offline_bias_estimate; placeholders {root} {experiment} {cycle}
   #   # {lead} and the keys under `templates`
-    satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_thickness_cloud_consistent/satbias_ahi-cld_himawari9.h5
+    satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_modelcloudp3_cloud_consistent/satbias_ahi-cld_himawari9.h5
   #   # same syntax (and coefficient names) as `predictors` in the offline yaml; left
   #   # out -> every coefficient of the satbias file from the obsout group <name>Predictor
     predictors:
       - constantPredictor
-      - thickness_200_50hPaPredictor
-      - thickness_850_300hPaPredictor
+     #- thickness_200_50hPaPredictor
+     #- thickness_850_300hPaPredictor
+      - {compute: ca, method: H16, cloud: model}
+      - {compute: ca, method: H16, cloud: model, power: 2}
+      - {compute: ca, method: H16, cloud: model, power: 3}     
   #   # - {compute: ca, method: H16, fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}}
   #   # - {compute: ca, method: H16, cloud: model}   (-> ModelCldImpact; cloud: both | model | obs;
   #   #   default names SymmCldImpact / ModelCldImpact as offline_bias_estimate)
@@ -236,7 +239,7 @@ plot:
 # ---------------------------------------------------------------------------
 output:
   dir: ./figs
-  prefix: ahi_himawari9_rttov_baseline_H16_BC_constant_thickness_cloud_consistent
+  prefix: ahi_himawari9_rttov_baseline_H16_BC_constant_modelcloudp3_cloud_consistent
   format: png
   dpi: 150
   table: true              # also write the binned N / mean / std / rms as text

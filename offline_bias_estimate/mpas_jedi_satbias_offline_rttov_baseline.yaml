@@ -4,7 +4,7 @@
 # Templates in satbias_output / tlapmean paths: {expname_tag} {instrument} {type},
 # and {output_dir} (= satbias_output.dir, after formatting)
 
-expname_tag: rttov_baseline_caH16_constant_modelcloud_cloud_consistent
+expname_tag: rttov_baseline_caH16_constant_modelcloudp3_cloud_consistent
 
 instruments: [ahi-cld_himawari9]
 
@@ -86,6 +86,9 @@ predictors:
   - constantPredictor
  # - thickness_200_50hPaPredictor
  # - thickness_850_300hPaPredictor
+  - {compute: ca, method: H16, cloud: model}
+  - {compute: ca, method: H16, cloud: model, power: 2}
+  - {compute: ca, method: H16, cloud: model, power: 3}
  #- symmetricCloudImpactIRPredictor
  #- symmetricCloudImpactIR_order_2Predictor
  #- symmetricCloudImpactIR_order_3Predictor
@@ -96,7 +99,7 @@ predictors:
 # (e.g. thickness_200_50hPa for thickness_200_50hPaPredictor), or all (every
 # predictor except constant); null = off. A normalized predictor such as
 # thickness should be close to mean 0 / std 1 if its mean / std settings are right.
-monitor_predictors: [thickness_200_50hPa, thickness_850_300hPa]
+#monitor_predictors: [thickness_200_50hPa, thickness_850_300hPa]
 
 # Observation error for R = diag(err^2)
 #   source: file -> obsout error group (groups.err, e.g. EffectiveError)
