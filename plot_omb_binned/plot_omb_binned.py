@@ -344,6 +344,14 @@ def _offline_ca_bclr(p):
     return m, s
 
 
+def _offline_ca_cloud(p):
+    """cloud of a computed CA predictor: both (combined by the method) | model | obs"""
+    cloud = str(p.get("cloud", "both")).lower()
+    if cloud not in ("both", "model", "obs"):
+        raise ValueError(f"bias.offline.predictors: ca cloud must be both, model or obs, not {cloud}")
+    return cloud
+
+
 def offline_predictors(cfg, coef_names):
     """[(coefficient name, source)]; source = obsout variable (str) or ('ca', params)"""
     spec = offline_settings(cfg).get("predictors")
@@ -360,8 +368,10 @@ def offline_predictors(cfg, coef_names):
                                  "(available: ca)")
             m, bclr = _offline_ca_bclr(p)
             power = int(p.get("power", 1))
+            cloud = _offline_ca_cloud(p)
             if name is None:
                 name = (f"ca_{m}" + ("_fixedBclr" if m == "S26" and bclr == "fixed" else "")
+                        + (f"_{cloud}" if cloud != "both" else "")
                         + (f"_order_{power}" if power != 1 else ""))
             out.append((str(name), ("ca", p)))
         elif isinstance(item, dict):
@@ -409,7 +419,10 @@ def _offline_ca(f, p, cfg, chan_list):
         fixed = {int(k): float(v) for k, v in (p.get("fixed_bclr") or DEFAULT_FIXED_BCLR).items()}
         c = np.array([fixed.get(ch, np.nan) for ch in chan_list])[None, :]
     o, b, c = (np.where(_ok(a), a, np.nan) for a in (o, b, c))
-    return compute_ca(b, o, c, m) ** int(p.get("power", 1))
+    cloud = _offline_ca_cloud(p)
+    ca = (np.maximum(c - b, 0.0) if cloud == "model" else
+          np.maximum(c - o, 0.0) if cloud == "obs" else compute_ca(b, o, c, m))
+    return ca ** int(p.get("power", 1))
 
 
 def offline_check(cfg, experiment, channels):

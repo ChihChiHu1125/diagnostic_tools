@@ -59,9 +59,14 @@ groups:
 #                   clear_sky_group: ClearSkyHofX
 #                   fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}   (default)
 #                   power: 1                      CA^power (2, 3 for higher orders)
-#                 default name: ca_<method>[_fixedBclr][_order_<power>]
+#                   cloud: both | model | obs     (default both = model and obs combined by
+#                                                  the method; model: max(Bclr - B, 0) only,
+#                                                  obs: max(Bclr - O, 0) only, Bclr of the method)
+#                 default name: ca_<method>[_fixedBclr][_<cloud>][_order_<power>]
 #   - {compute: ca, method: S26}                                 -> ca_S26
 #   - {compute: ca, method: S26, s26_bclr: fixed, power: 2}      -> ca_S26_fixedBclr_order_2
+#   - {compute: ca, method: H16, cloud: model}                   -> ca_H16_model
+#   - {compute: ca, method: O14, cloud: model, power: 2}         -> ca_O14_model_order_2
 #   Observations with no valid value (e.g. missing ClearSkyHofX) are not used.
 #   NOTE: UFO does not know computed predictors: their coefficients are for offline use
 #   (e.g. a bias source in plot_omb_binned), not for a JEDI satbias input as they are.

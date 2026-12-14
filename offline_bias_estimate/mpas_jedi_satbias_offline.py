@@ -30,7 +30,9 @@ Predictors, two kinds (mixed freely in the `predictors` list):
     trailing "Predictor". "all" takes every *Predictor group.
   computed from file variables: {compute: <kind>, name: ..., <parameters>}
     ca  cloud effect CA (O14 | H16 | S26, s26_bclr clear_sky_hofx | fixed; the same CA as
-        obs_error and plot_omb_binned), raised to `power` (default 1)
+        obs_error and plot_omb_binned), raised to `power` (default 1); cloud: both (default,
+        model and observation combined by the method) | model | obs (one side only,
+        max(Bclr - B, 0) or max(Bclr - O, 0), Bclr of the method)
   Adding a computed predictor: write f(ctx, **params) -> (nlocs, nchans) array, decorate it
   with @register_predictor("my_kind", default_name), use {compute: my_kind, ...} in the YAML.
   Observations with a non-finite predictor value are not used (for that channel).
@@ -242,7 +244,24 @@ def ca_settings(ca, where):
     fixed = {int(k): float(v) for k, v in (ca.get('fixed_bclr') or DEFAULT_FIXED_BCLR).items()}
     return method, bclr, ca.get('clear_sky_group', 'ClearSkyHofX'), fixed
 
-def ca_from_file(ctx, method, bclr, clear_sky_group, fixed_bclr):
+CA_CLOUD = ('both', 'model', 'obs')
+
+def one_sided_cloud(b, o, c, method, cloud='both'):
+    '''cloud effect of `cloud`: both -> compute_ca (model and observation combined by the
+       method), model -> max(c - b, 0), obs -> max(c - o, 0)'''
+    if cloud == 'model':
+        return np.maximum(c - b, 0.0)
+    if cloud == 'obs':
+        return np.maximum(c - o, 0.0)
+    return compute_ca(b, o, c, method)
+
+def ca_cloud(p, where):
+    cloud = str(p.get('cloud', 'both')).lower()
+    if cloud not in CA_CLOUD:
+        raise ValueError(f"{where}.cloud must be one of {list(CA_CLOUD)}, not {cloud}")
+    return cloud
+
+def ca_from_file(ctx, method, bclr, clear_sky_group, fixed_bclr, cloud='both'):
     '''CA (location, channel) from O, B = hofx - bias (without BC) and Bclr'''
     g = ctx.groups
     o = ctx.read2d(g['obs']).astype(np.float64)
@@ -251,7 +270,7 @@ def ca_from_file(ctx, method, bclr, clear_sky_group, fixed_bclr):
         c = ctx.read2d(clear_sky_group).astype(np.float64)
     else:
         c = np.array([fixed_bclr.get(ch, np.nan) for ch in ctx.channels])[None, :]
-    return compute_ca(b, o, c, method)
+    return one_sided_cloud(b, o, c, method, cloud)
 
 def ca_text(method, bclr, clear_sky_group):
     form = 'max' if CA_METHODS[method] == 'max' else 'mean'
@@ -332,22 +351,33 @@ def register_predictor(kind, default_name):
 def _ca_name(p):
     method, bclr, _, _ = ca_settings(p, 'predictors[ca]')
     power = int(p.get('power', 1))
+    cloud = ca_cloud(p, 'predictors[ca]')
     return (f"ca_{method}" + ("_fixedBclr" if method == 'S26' and bclr == 'fixed' else "")
+            + (f"_{cloud}" if cloud != 'both' else "")
             + (f"_order_{power}" if power != 1 else ""))
 
 @register_predictor('ca', _ca_name)
 def predictor_ca(ctx, method='O14', s26_bclr='clear_sky_hofx', clear_sky_group='ClearSkyHofX',
-                 fixed_bclr=None, power=1):
-    '''cloud effect CA [K] (same definition as obs_error.ca), to the power `power`'''
+                 fixed_bclr=None, power=1, cloud='both'):
+    '''cloud effect CA [K] (same definition as obs_error.ca), to the power `power`;
+       cloud model / obs: that side only (Bclr of the method)'''
     st = ca_settings(dict(method=method, s26_bclr=s26_bclr, clear_sky_group=clear_sky_group,
                           fixed_bclr=fixed_bclr), 'predictors[ca]')
-    return ca_from_file(ctx, *st) ** int(power)
+    cloud = ca_cloud(dict(cloud=cloud), 'predictors[ca]')
+    return ca_from_file(ctx, *st, cloud=cloud) ** int(power)
 
 def computed_text(kind, params):
     if kind == 'ca':
         st = ca_settings(params, 'predictors[ca]')
         p = int(params.get('power', 1))
-        return ca_text(*st[:3]) + (f" ^ {p}" if p != 1 else "") + " [computed]"
+        cloud = ca_cloud(params, 'predictors[ca]')
+        if cloud != 'both':
+            bc = st[2] if st[1] == 'clear_sky_hofx' else 'fixed_bclr'
+            side = 'B' if cloud == 'model' else 'O'
+            txt = f"{cloud} cloud effect max(Bclr − {side}, 0) ({st[0]}, Bclr = {bc})"
+        else:
+            txt = ca_text(*st[:3])
+        return txt + (f" ^ {p}" if p != 1 else "") + " [computed]"
     return f"{kind}({params}) [computed]"
 
 def resolve_predictors(spec, fname):
