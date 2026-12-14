@@ -344,6 +344,10 @@ def _offline_ca_bclr(p):
     return m, s
 
 
+# default name of a computed predictor -> its name before the UFO names (older satbias files)
+_OFFLINE_LEGACY = {}
+
+
 def _offline_ca_cloud(p):
     """cloud of a computed CA predictor: both (combined by the method) | model | obs"""
     cloud = str(p.get("cloud", "both")).lower()
@@ -369,10 +373,16 @@ def offline_predictors(cfg, coef_names):
             m, bclr = _offline_ca_bclr(p)
             power = int(p.get("power", 1))
             cloud = _offline_ca_cloud(p)
+            legacy = (f"ca_{m}" + ("_fixedBclr" if m == "S26" and bclr == "fixed" else "")
+                      + (f"_{cloud}" if cloud != "both" else "")
+                      + (f"_order_{power}" if power != 1 else ""))
             if name is None:
-                name = (f"ca_{m}" + ("_fixedBclr" if m == "S26" and bclr == "fixed" else "")
-                        + (f"_{cloud}" if cloud != "both" else "")
-                        + (f"_order_{power}" if power != 1 else ""))
+                # as offline_bias_estimate: UFO names SymmCldImpact / ModelCldImpact
+                order = f"_order_{power}" if power != 1 else ""
+                name = ("SymmCldImpact" + order if cloud == "both" and m in ("O14", "H16") else
+                        "ModelCldImpact" + order if cloud == "model" else legacy)
+                if name != legacy:
+                    _OFFLINE_LEGACY[str(name)] = legacy
             out.append((str(name), ("ca", p)))
         elif isinstance(item, dict):
             var = str(item["var"])
@@ -432,6 +442,14 @@ def offline_check(cfg, experiment, channels):
     path = offline_path(cfg, o["satbias"], experiment)
     chans, beta = read_satbias(path)
     preds = offline_predictors(cfg, list(beta))
+    for n, _ in preds:
+        old = _OFFLINE_LEGACY.get(n)
+        if n not in beta and old in beta:
+            if (path, n) not in _OFFLINE_WARNED:
+                _OFFLINE_WARNED.add((path, n))
+                print(f"Note: {n} not in {path}, use its coefficients under the earlier name {old}")
+            beta = dict(beta)
+            beta[n] = beta.pop(old)
     missing = [n for n, _ in preds if n not in beta]
     if missing:
         raise KeyError(f"bias.offline: no coefficients for predictors {missing} in {path} "

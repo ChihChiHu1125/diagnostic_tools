@@ -60,7 +60,8 @@ bias:
       - thickness_200_50hPaPredictor
       - thickness_850_300hPaPredictor
   #   # - {compute: ca, method: H16, fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}}
-  #   # - {compute: ca, method: H16, cloud: model}   (model cloud only; cloud: both | model | obs)
+  #   # - {compute: ca, method: H16, cloud: model}   (-> ModelCldImpact; cloud: both | model | obs;
+  #   #   default names SymmCldImpact / ModelCldImpact as offline_bias_estimate)
   #   # only if the offline run had tlapmean.update: true (its input and output files)
   #   tlapmean: {input: null, output: null}
     tag: offline             # file names get BC-<tag>

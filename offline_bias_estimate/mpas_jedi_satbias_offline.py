@@ -33,6 +33,8 @@ Predictors, two kinds (mixed freely in the `predictors` list):
         obs_error and plot_omb_binned), raised to `power` (default 1); cloud: both (default,
         model and observation combined by the method) | model | obs (one side only,
         max(Bclr - B, 0) or max(Bclr - O, 0), Bclr of the method)
+        default coefficient names as in UFO: SymmCldImpact (cloud both, O14 / H16),
+        ModelCldImpact (cloud model), + _order_<power>; others ca_<method>...
   Adding a computed predictor: write f(ctx, **params) -> (nlocs, nchans) array, decorate it
   with @register_predictor("my_kind", default_name), use {compute: my_kind, ...} in the YAML.
   Observations with a non-finite predictor value are not used (for that channel).
@@ -348,13 +350,32 @@ def register_predictor(kind, default_name):
         return func
     return decorator
 
-def _ca_name(p):
+def _ca_legacy_name(p):
+    '''default name before the UFO names: ca_<method>[_fixedBclr][_<cloud>][_order_<power>]'''
     method, bclr, _, _ = ca_settings(p, 'predictors[ca]')
     power = int(p.get('power', 1))
     cloud = ca_cloud(p, 'predictors[ca]')
     return (f"ca_{method}" + ("_fixedBclr" if method == 'S26' and bclr == 'fixed' else "")
             + (f"_{cloud}" if cloud != 'both' else "")
             + (f"_order_{power}" if power != 1 else ""))
+
+def _ca_name(p):
+    '''default coefficient name, aligned with UFO: SymmCldImpact (cloud both, O14 / H16;
+       UFO predictor SymmCldImpact), ModelCldImpact (cloud model, to be added to UFO),
+       + _order_<power> as UFO `order`; S26 and cloud obs keep ca_<method>...'''
+    method, _, _, _ = ca_settings(p, 'predictors[ca]')
+    power = int(p.get('power', 1))
+    cloud = ca_cloud(p, 'predictors[ca]')
+    order = f"_order_{power}" if power != 1 else ""
+    if cloud == 'both' and method in ('O14', 'H16'):
+        return "SymmCldImpact" + order
+    if cloud == 'model':
+        return "ModelCldImpact" + order
+    return _ca_legacy_name(p)
+
+# coefficient name -> name used before the UFO names (computed predictors with default names),
+# so a satbias_input written by an earlier run still provides the starting coefficients
+LEGACY_NAMES = {}
 
 @register_predictor('ca', _ca_name)
 def predictor_ca(ctx, method='O14', s26_bclr='clear_sky_hofx', clear_sky_group='ClearSkyHofX',
@@ -401,6 +422,14 @@ def resolve_predictors(spec, fname):
                     ca_settings(params, f"predictors[{name or 'ca'}]")   # check early
                 if name is None:
                     name = COMPUTED_PREDICTORS[kind][1](params)
+                    if kind == 'ca':
+                        old = _ca_legacy_name(params)
+                        if old != name:
+                            LEGACY_NAMES[str(name)] = old
+                        if name.startswith('SymmCldImpact') and \
+                                str(params.get('method', 'O14')).upper() == 'O14':
+                            print(f"Note: {name} here is the one-sided O14 CA; UFO SymmCldImpact "
+                                  "without btlim is the symmetric |Bclr - B|, |Bclr - O| form")
                 out.append((str(name), (kind, params)))
                 continue
             if isinstance(item, dict):
@@ -671,7 +700,15 @@ class SatbiasIO():
                     for ich, j in enumerate(index):
                         if j is not None:
                             store[key][ich] = factor*values[j]
-            missing = [p for p in self.predictorNames if p not in hdf5['BiasCoefficients']]
+            for p in self.predictorNames:
+                old = LEGACY_NAMES.get(p)
+                if p not in hdf5['BiasCoefficients'] and old in hdf5['BiasCoefficients']:
+                    print(f"Note: {p} not in {fname}, start from its coefficients under the "
+                          f"earlier name {old}")
+                    self.beta_dict[p] = self.beta_dict.pop(old)
+                    self.err_dict[p] = self.err_dict.pop(old)
+            missing = [p for p in self.predictorNames if p not in hdf5['BiasCoefficients']
+                       and LEGACY_NAMES.get(p) not in hdf5['BiasCoefficients']]
             if missing:
                 print(f"Warning: predictors {missing} not in {fname}, use prior for them")
         print("Read initial satbias from", fname)

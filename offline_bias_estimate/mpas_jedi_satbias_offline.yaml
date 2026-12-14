@@ -64,11 +64,19 @@ groups:
 #                   cloud: both | model | obs     (default both = model and obs combined by
 #                                                  the method; model: max(Bclr - B, 0) only,
 #                                                  obs: max(Bclr - O, 0) only, Bclr of the method)
-#                 default name: ca_<method>[_fixedBclr][_<cloud>][_order_<power>]
+#                 default name (as UFO; power -> _order_<power> like UFO `order`):
+#                   cloud both, O14 / H16 -> SymmCldImpact   (UFO predictor SymmCldImpact)
+#                   cloud model           -> ModelCldImpact  (not in UFO yet)
+#                   S26, cloud obs        -> ca_<method>[_fixedBclr][_obs]
+#                 H16 equals UFO SymmCldImpact with btlim = fixed_bclr; UFO without btlim
+#                 (O14) is the symmetric |Bclr-B|, |Bclr-O| form, not this one-sided CA.
+#                 A satbias_input with the earlier names (ca_H16, ...) is still read.
 #   - {compute: ca, method: S26}                                 -> ca_S26
 #   - {compute: ca, method: S26, s26_bclr: fixed, power: 2}      -> ca_S26_fixedBclr_order_2
-#   - {compute: ca, method: H16, cloud: model}                   -> ca_H16_model
-#   - {compute: ca, method: O14, cloud: model, power: 2}         -> ca_O14_model_order_2
+#   - {compute: ca, method: H16}                                 -> SymmCldImpact
+#   - {compute: ca, method: H16, power: 2}                       -> SymmCldImpact_order_2
+#   - {compute: ca, method: H16, cloud: model}                   -> ModelCldImpact
+#   - {compute: ca, method: O14, cloud: model, power: 2}         -> ModelCldImpact_order_2
 #   Observations with no valid value (e.g. missing ClearSkyHofX) are not used.
 #   NOTE: UFO does not know computed predictors: their coefficients are for offline use
 #   (e.g. a bias source in plot_omb_binned), not for a JEDI satbias input as they are.
