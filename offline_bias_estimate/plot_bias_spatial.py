@@ -10,7 +10,10 @@ Rows = channels; per cycle three figures:
                                  the model closer to the observation)
   <prefix>_term-<name>_<tag>_<cycle>   one figure per predictor <name>:
                                  O-B before BC | predictor value p | beta * p | total
-                                 correction (beta * p and total share one colour range)
+                                 correction (beta * p and total share one colour range);
+                                 powers of one predictor (<name>, <name>_order_2, ...) form
+                                 one figure: value of the lowest order | sum of their beta*p
+  all in <output.dir>/<tag>/ (tag = bias.offline.tag, or "file" for bias.source file)
   (bias.source file without bias.file_terms: <prefix>_total_<tag>_<cycle> with
    O-B before BC | total correction)
 
@@ -31,6 +34,7 @@ Usage:
   python plot_bias_spatial.py plot_bias_spatial.yaml
 """
 import os
+import re
 import sys
 
 import numpy as np
@@ -175,6 +179,17 @@ def color_range(pcfg, key, ch, arrays, symmetric):
     return float(v[0]), float(v[1])
 
 
+def group_orders(names):
+    """[(base, [(index, name, order)])] in order of first appearance: names that differ only in
+    a trailing _order_<N> (UFO / VarBC naming of powers) form one group, sorted by order"""
+    groups = {}
+    for k, n in enumerate(names):
+        m = re.fullmatch(r"(.+)_order_(\d+)", n)
+        base, order = (m.group(1), int(m.group(2))) if m else (n, 1)
+        groups.setdefault(base, []).append((k, n, order))
+    return [(b, sorted(v, key=lambda t: t[2])) for b, v in groups.items()]
+
+
 def stats_text(x):
     x = x[np.isfinite(x)]
     if x.size == 0:
@@ -277,7 +292,6 @@ def main():
     carto = load_cartopy(pcfg.get("cartopy", "auto"))
     ocfg = cfg.get("output", {}) or {}
     odir = ocfg.get("dir", "./figs")
-    os.makedirs(odir, exist_ok=True)
     prefix = ocfg.get("prefix", "ahi")
     fmt = ocfg.get("format", "png")
     dpi = int(ocfg.get("dpi", 150))
@@ -285,15 +299,19 @@ def main():
     source = bias_mode(cfg)
     b = cfg.get("bias", {}) or {}
     if source == "offline":
-        tag = "BC-" + str((b.get("offline") or {}).get("tag", "offline"))
+        subdir = str((b.get("offline") or {}).get("tag", "offline"))
+        tag = "BC-" + subdir
         btxt = pob.offline_text(cfg)
     else:
+        subdir = "file"
         tag = "BC"
         btxt = f"obsout {groups['bias']}" + (" (terms from bias.file_terms)"
                                               if terms_cfg(cfg) is not None else "")
     if terms_cfg(cfg) is None:
         print("Note: bias.source file without bias.file_terms.satbias: only the total "
               "correction is drawn in the terms figure")
+    odir = os.path.join(odir, subdir)          # one folder per bias setting
+    os.makedirs(odir, exist_ok=True)
     raw_txt = f"hofx − {groups['bias']}" if b.get("hofx_includes_bias", True) else "hofx"
     sel_txt = ", ".join(n for n, _ in criteria) or "all valid observations"
     print(f"experiment: {cfg['experiment']}\nbias: {btxt}\ndata selection: {sel_txt}")
@@ -334,14 +352,24 @@ def main():
         }
         names = [n for n, _ in data[channels[0]]["terms"]]
         note = "β·p is added to the model BT; O−B after = O−B before − total"
-        for k, name in enumerate(names):
-            PRED = ("pred", False, ("pred_range", name), pcfg.get("cmap_pred", "viridis"), "")
-            figs[f"term-{name}"] = figure(data, channels, {ch: [
+        for base, members in group_orders(names):
+            # members: [(index, name, order)] sorted by order; the value panel shows the lowest
+            k0, name0, _ = members[0]
+            ks = [k for k, _, _ in members]
+            PRED = ("pred", False, ("pred_range", name0), pcfg.get("cmap_pred", "viridis"), "")
+            if len(members) == 1:
+                tlabel, ttitle = f"β·p  {name0}", f"predictor {name0}: value p and correction β·p"
+            else:
+                orders = " + ".join(f"β{o}·p{'' if o == 1 else '^' + str(o)}" for _, _, o in members)
+                tlabel = f"Σ β·p  {base} ({len(members)} orders)"
+                ttitle = (f"predictor {base}, orders {[o for _, _, o in members]}: value {name0} and "
+                          f"correction {orders}")
+            figs[f"term-{base}"] = figure(data, channels, {ch: [
                 ("O−B before BC", lambda d: d["obs"] - d["raw"], OMB3),
-                (f"predictor {name}", lambda d, k=k: d["preds"][k][1], PRED),
-                (f"β·p  {name}", lambda d, k=k: d["terms"][k][1], TERM),
+                (f"predictor {name0}", lambda d, k=k0: d["preds"][k][1], PRED),
+                (tlabel, lambda d, ks=ks: sum(d["terms"][k][1] for k in ks), TERM),
                 ("total correction", lambda d: d["total"], TERM)] for ch in channels},
-                f"{head}\npredictor {name}: value p and correction β·p ({note})", pcfg, carto)
+                f"{head}\n{ttitle} ({note})", pcfg, carto)
         if not names:
             figs["total"] = figure(data, channels, {ch: [
                 ("O−B before BC", lambda d: d["obs"] - d["raw"], OMB3),

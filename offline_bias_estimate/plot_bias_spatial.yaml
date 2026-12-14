@@ -5,6 +5,8 @@
 #   <prefix>_term-<name>_<tag>_<cycle>  one figure per predictor <name>:
 #                                 O-B before BC | predictor value p | beta*p | total correction
 #                                 (beta*p and total share one colour range)
+#                                 powers of one predictor (<name>, <name>_order_2, ...):
+#                                 one figure, value of the lowest order | sum of beta*p
 #   <tag> = BC (bias.source: file) or BC-<bias.offline.tag> (offline)
 # Usage:  python plot_bias_spatial.py plot_bias_spatial.yaml
 
@@ -95,7 +97,7 @@ plot:
   cmap_pred: viridis
 
 output:
-  dir: ./figs_spatial
+  dir: ./figs_spatial               # figures go to <dir>/<bias.offline.tag>/ (<dir>/file/ for source file)
   prefix: ahi_rttov_baseline
   format: png
   dpi: 150

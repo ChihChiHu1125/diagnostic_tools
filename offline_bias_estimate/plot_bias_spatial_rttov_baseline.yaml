@@ -96,7 +96,7 @@ plot:
   # cmap_dabs: RdBu_r        # |O-B after| - |O-B before|: blue = smaller after BC
 
 output:
-  dir: ./figs
+  dir: ./figs               # figures go to <dir>/<bias.offline.tag>/ (<dir>/file/ for source file)
   prefix: ahi_rttov_baseline
   format: png
   dpi: 150
