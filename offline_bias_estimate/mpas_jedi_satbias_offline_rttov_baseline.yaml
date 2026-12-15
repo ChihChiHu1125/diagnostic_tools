@@ -4,7 +4,7 @@
 # Templates in satbias_output / tlapmean paths: {expname_tag} {instrument} {type},
 # and {output_dir} (= satbias_output.dir, after formatting)
 
-expname_tag: rttov_baseline_caH16_constant_modelcloudp3_cloud_consistent
+expname_tag: rttov_baseline_caH16_constant_modelcloudp5_cloud_consistent
 
 instruments: [ahi-cld_himawari9]
 
@@ -89,6 +89,8 @@ predictors:
   - {compute: ca, method: H16, cloud: model}
   - {compute: ca, method: H16, cloud: model, power: 2}
   - {compute: ca, method: H16, cloud: model, power: 3}
+  - {compute: ca, method: H16, cloud: model, power: 4}
+  - {compute: ca, method: H16, cloud: model, power: 5}
  #- symmetricCloudImpactIRPredictor
  #- symmetricCloudImpactIR_order_2Predictor
  #- symmetricCloudImpactIR_order_3Predictor
