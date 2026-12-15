@@ -65,6 +65,8 @@ bias:
   #   # - {compute: ca, method: H16, fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}}
   #   # - {compute: ca, method: H16, cloud: model}   (-> ModelCldImpact; cloud: both | model | obs;
   #   #   default names SymmCldImpact / ModelCldImpact as offline_bias_estimate)
+  #   # - {compute: tent, method: H16, n: 7, max: {8: 7.0, 9: 14.0, 10: 21.0, 13: 70.0}}
+  #   #   (-> ModelCldImpact_tent_1 ... _7, tent syntax as offline_bias_estimate)
   #   # only if the offline run had tlapmean.update: true (its input and output files)
   #   tlapmean: {input: null, output: null}
     tag: offline             # file names get BC-<tag>

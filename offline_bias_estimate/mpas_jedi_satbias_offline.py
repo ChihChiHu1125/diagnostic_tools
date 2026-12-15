@@ -35,6 +35,11 @@ Predictors, two kinds (mixed freely in the `predictors` list):
         max(Bclr - B, 0) or max(Bclr - O, 0), Bclr of the method)
         default coefficient names as in UFO: SymmCldImpact (cloud both, O14 / H16),
         ModelCldImpact (cloud model), + _order_<power>; others ca_<method>...
+    tent  piecewise tent functions of the cloud effect (Hu & Tong 2026, JAMES, Part II,
+        eqs. 11-13): n tents, centres c_j = j * max / n (j = 1..n), half width max / n; the
+        last one rises from c_(n-1) to max and stays 1 above. One YAML item gives n predictors
+        <cloud name>_tent_<j> (ModelCldImpact_tent_1 ...). Same CA settings as ca, but
+        cloud defaults to model; max per channel ({channel: value} or one value).
   Adding a computed predictor: write f(ctx, **params) -> (nlocs, nchans) array, decorate it
   with @register_predictor("my_kind", default_name), use {compute: my_kind, ...} in the YAML.
   Observations with a non-finite predictor value are not used (for that channel).
@@ -387,7 +392,62 @@ def predictor_ca(ctx, method='O14', s26_bclr='clear_sky_hofx', clear_sky_group='
     cloud = ca_cloud(dict(cloud=cloud), 'predictors[ca]')
     return ca_from_file(ctx, *st, cloud=cloud) ** int(power)
 
+TENT_KEYS = ('n', 'max')
+
+def tent_settings(p, where):
+    '''(n, {channel: max} or float) of a tent predictor'''
+    if 'n' not in p or 'max' not in p:
+        raise ValueError(f"{where}: tent needs n (number of tents) and max (per channel)")
+    n = int(p['n'])
+    if n < 1:
+        raise ValueError(f"{where}: tent n must be >= 1, not {n}")
+    mx = p['max']
+    mx = {int(k): float(v) for k, v in mx.items()} if isinstance(mx, dict) else float(mx)
+    return n, mx
+
+def tent_max(mx, channels):
+    '''(1, nchans) max per channel; NaN for channels without one'''
+    if isinstance(mx, dict):
+        return np.array([mx.get(ch, np.nan) for ch in channels], dtype=np.float64)[None, :]
+    return np.full((1, len(channels)), mx)
+
+def tent_basis(x, j, n, xmax):
+    '''tent j (1..n) of x: 1 - |x - c_j| / d with c_j = j d, d = xmax / n; the last tent
+       is 0 below c_(n-1), rises to 1 at xmax and stays 1 above (NaN stays NaN)'''
+    d = xmax/n
+    if j < n:
+        return np.maximum(0.0, 1.0 - np.abs(x - j*d)/d)
+    return np.clip((x - (n - 1)*d)/d, 0.0, 1.0)
+
+def tent_cloud_params(p):
+    '''CA settings of a tent predictor (cloud defaults to model)'''
+    q = {k: v for k, v in p.items() if k not in TENT_KEYS + ('_j', 'power')}
+    q.setdefault('cloud', 'model')
+    return q
+
+def _tent_name(p):
+    return f"{_ca_name(tent_cloud_params(p))}_tent_{p['_j']}"
+
+@register_predictor('tent', _tent_name)
+def predictor_tent(ctx, n, max, _j, **ca):
+    '''tent _j of the cloud effect (cloud default model); the cloud effect of one file is
+       computed once for all tents'''
+    nn, mx = tent_settings(dict(n=n, max=max), 'predictors[tent]')
+    return tent_basis(tent_proxy(ctx, tent_cloud_params(ca)), int(_j), nn, tent_max(mx, ctx.channels))
+
+def tent_proxy(ctx, q):
+    '''cloud effect of tent CA settings q, computed once per file'''
+    key = ('__tent_proxy__',) + tuple(sorted((k, str(v)) for k, v in q.items()))
+    if key not in ctx._cache:
+        ctx._cache[key] = predictor_ca(ctx, **q)
+    return ctx._cache[key]
+
 def computed_text(kind, params):
+    if kind == 'tent':
+        n, mx = tent_settings(params, 'predictors[tent]')
+        return (f"tent {params['_j']}/{n} (max {mx}) of " +
+                computed_text('ca', tent_cloud_params(params)).replace(' [computed]', '') +
+                " [computed]")
     if kind == 'ca':
         st = ca_settings(params, 'predictors[ca]')
         p = int(params.get('power', 1))
@@ -401,15 +461,24 @@ def computed_text(kind, params):
         return txt + (f" ^ {p}" if p != 1 else "") + " [computed]"
     return f"{kind}({params}) [computed]"
 
-def order_groups(names):
+def order_groups(names, tents=False):
     '''[(base, [(index, name, order)])]: names that differ only in a trailing _order_<N> (the
-       UFO / VarBC naming of powers) form one group, sorted by order'''
-    groups = {}
+       UFO / VarBC naming of powers) form one group, sorted by order; with tents, also
+       <base>_tent_<j> (order = j) as [(base, members, "tent")], others "order"'''
+    groups, kinds = {}, {}
     for k, n in enumerate(names):
+        mt = re.fullmatch(r"(.+)_tent_(\d+)", n) if tents else None
         m = re.fullmatch(r"(.+)_order_(\d+)", n)
-        base, order = (m.group(1), int(m.group(2))) if m else (n, 1)
+        if mt:
+            base, order, kind = mt.group(1) + "_tent", int(mt.group(2)), "tent"
+        elif m:
+            base, order, kind = m.group(1), int(m.group(2)), "order"
+        else:
+            base, order, kind = n, 1, "order"
         groups.setdefault(base, []).append((k, n, order))
-    return [(b, sorted(v, key=lambda t: t[2])) for b, v in groups.items()]
+        kinds[base] = kind
+    out = [(b, sorted(v, key=lambda t: t[2])) for b, v in groups.items()]
+    return [(b, v, kinds[b]) for b, v in out] if tents else out
 
 def resolve_predictors(spec, fname):
     '''[(coefficient name, source)] from the `predictors` list of the YAML; source is an
@@ -430,6 +499,23 @@ def resolve_predictors(spec, fname):
                                      f"{sorted(COMPUTED_PREDICTORS)}")
                 if kind == 'ca':
                     ca_settings(params, f"predictors[{name or 'ca'}]")   # check early
+                if kind == 'tent':
+                    if 'power' in params:
+                        raise ValueError("predictors[tent]: no power for tents")
+                    ca_settings(tent_cloud_params(params), 'predictors[tent]')
+                    ca_cloud(tent_cloud_params(params), 'predictors[tent]')
+                    n, mx = tent_settings(params, 'predictors[tent]')
+                    if isinstance(mx, dict):
+                        with h5py.File(fname, 'r') as ff:
+                            chs = [int(c) for c in ff['Channel'][:]]
+                        miss = [c for c in chs if c not in mx]
+                        if miss:
+                            warn_missing_channels('predictors[tent].max', miss)
+                    for j in range(1, n + 1):
+                        pj = dict(params, _j=j)
+                        nm = f"{name}_{j}" if name else _tent_name(pj)
+                        out.append((str(nm), (kind, pj)))
+                    continue
                 if name is None:
                     name = COMPUTED_PREDICTORS[kind][1](params)
                     if kind == 'ca':
@@ -517,7 +603,17 @@ class ObsoutReader():
         if _none_if_null(spec.get('file', 'correction_curve_{group}_{instrument}.png')) is None:
             return
         self.curve_width = spec.get('bin_width')        # None, number or {group: number}
-        for base, members in order_groups(self.predictorNames):
+        self.curve_tent = {}                        # tent group -> (CA params, n, max)
+        for base, members, kind in order_groups(self.predictorNames, tents=True):
+            if kind == 'tent':
+                kind_, params = self.computed[self.predictorVars[members[0][1]]] \
+                    if self.predictorVars[members[0][1]] in self.computed else (None, None)
+                if kind_ != 'tent':
+                    continue
+                n, mx = tent_settings(params, 'predictors[tent]')
+                self.curve_tent[base] = (tent_cloud_params(params), n, mx)
+                self.curves.append((base, members))
+                continue
             if len(members) < 2:
                 continue
             if members[0][2] != 1:
@@ -525,15 +621,16 @@ class ObsoutReader():
                 continue
             self.curves.append((base, members))
         if self.curves:
-            print("Correction curves (sum beta_k p^k vs p) for: " +
+            print("Correction curves (sum beta_k p^k or sum beta_j T_j(p) vs p) for: " +
                   ", ".join(f"{b} {[o for _, _, o in m]}" for b, m in self.curves))
         # (group, channel index) -> {'w': bin width, 'bins': {key: [n, sum d, sum P]},
         #                            'lo', 'hi': p range}
         self.curve_acc = {}
 
-    def _curve_add(self, P, d, ich):
+    def _curve_add(self, P, d, ich, values, sel):
         for base, members in self.curves:
-            x = P[members[0][0]]
+            # tents: x = the cloud effect itself; powers: x = the order-1 predictor
+            x = values['__proxy__' + base][sel, ich] if base in self.curve_tent else P[members[0][0]]
             st = self.curve_acc.get((base, ich))
             if st is None:
                 w = self.curve_width
@@ -626,6 +723,10 @@ class ObsoutReader():
             values[key] = np.broadcast_to(v[:, None], err.shape) if v.ndim == 1 else v
             # e.g. no ClearSkyHofX / fixed_bclr for the point: not used
             mask &= np.isfinite(values[key])
+        for base, (q, _, _) in getattr(self, 'curve_tent', {}).items():
+            # cloud effect of a tent group (from the cache of predictor_tent)
+            v = np.asarray(tent_proxy(ctx, q), np.float64)
+            values['__proxy__' + base] = np.broadcast_to(v[:, None], err.shape) if v.ndim == 1 else v
         return values, err, mask
 
     def _predictors(self, values, sel, ich):
@@ -664,7 +765,7 @@ class ObsoutReader():
             a['sdd']  += d @ d
             a['serr'] += e.sum()
             if self.curves:
-                self._curve_add(P, d, ich)
+                self._curve_add(P, d, ich, values, sel)
             for name in self.monitor:
                 x = P[self.predictorNames.index(name)]
                 mstats[(name, self.channels[ich])] = (x.size, x.mean(), x.std())
@@ -891,6 +992,10 @@ class MPAS_JEDI_BiasCorrection():
 # =========================================================
 # correction curves
 # =========================================================
+def ca_name_text(q):
+    '''x-axis label of a tent group: its cloud effect'''
+    return f"{_ca_name(q)}  (cloud effect [K])"
+
 def plot_correction_curves(obsout, results, beta0, outname, instrument, min_count=20):
     '''per predictor group with powers, one figure, a panel per channel: sum beta_k p^k vs p
        (new coefficients; dashed: the satbias_input ones), the binned mean of the O-B part this
@@ -925,25 +1030,45 @@ def plot_correction_curves(obsout, results, beta0, outname, instrument, min_coun
             ax2.tick_params(labelsize=7, colors='0.5')
             ax.set_zorder(ax2.get_zorder() + 1)
             ax.patch.set_visible(False)
-            p = np.linspace(st['lo'], st['hi'], 400)
-            curve = lambda b: sum(b[k]*p**o for k, o in zip(idx, orders))
+            tent = obsout.curve_tent.get(base)
             ok = n >= min_count
             ax.plot(centre[ok], target[ok], 'o', ms=3, color='C1',
                     label=f'binned mean O−B − other predictors (n ≥ {min_count})')
-            ax.plot(p, curve(beta), '-', color='C0', lw=1.8, label='Σ β·p^k (new)')
+            if tent is None:
+                p = np.linspace(st['lo'], st['hi'], 400)
+                curve = lambda b: sum(b[k]*p**o for k, o in zip(idx, orders))
+                lab = 'Σ β·p^k'
+            else:
+                _, nt, mx = tent
+                xmax = float(tent_max(mx, [obsout.channels[ich]])[0, 0])
+                p = np.linspace(min(st['lo'], 0.0), max(st['hi'], xmax), 600)
+                curve = lambda b: sum(b[k]*tent_basis(p, o, nt, xmax) for k, o in zip(idx, orders))
+                lab = 'Σ β_j T_j(p)'
+                nodes = xmax*np.arange(1, nt + 1)/nt
+                for c in nodes:
+                    ax.axvline(c, color='0.6', lw=0.4, ls=':')
+                ax.plot(nodes, [beta[k] for k in idx], 's', ms=4, color='C0', mfc='none',
+                        label='nodes (c_j, β_j)')
+            ax.plot(p, curve(beta), '-', color='C0', lw=1.8, label=f'{lab} (new)')
             if beta0 is not None:
                 ax.plot(p, curve(np.asarray(beta0[ich])), '--', color='C0', lw=1.2, alpha=0.6,
-                        label='Σ β·p^k (satbias_input)')
+                        label=f'{lab} (satbias_input)')
             ax.axhline(0, color='k', lw=0.5)
-            ax.set_xlim(st['lo'], st['hi'])
+            ax.set_xlim(p[0], p[-1])
             ax.set_title(f"ch{obsout.channels[ich]}  N={int(n.sum()):,}", fontsize=9)
-            ax.set_xlabel(base, fontsize=8)
+            ax.set_xlabel(base if tent is None else
+                          ca_name_text(tent[0]), fontsize=8)
             ax.set_ylabel('correction [K]', fontsize=8)
             ax.tick_params(labelsize=7)
         axes.flat[0].legend(fontsize=6.5, loc='best')
-        fig.suptitle(f"{instrument}: correction of {base} (orders {orders}) = "
-                     + " + ".join(f"β{o}·p" + (f"^{o}" if o != 1 else "") for o in orders)
-                     + " vs p; grey: histogram of p", fontsize=10)
+        if base in obsout.curve_tent:
+            fig.suptitle(f"{instrument}: correction of {base} ({len(orders)} tents, max per channel "
+                         f"{obsout.curve_tent[base][2]}) = Σ β_j T_j(p) vs cloud effect p; "
+                         "grey: histogram of p", fontsize=10)
+        else:
+            fig.suptitle(f"{instrument}: correction of {base} (orders {orders}) = "
+                         + " + ".join(f"β{o}·p" + (f"^{o}" if o != 1 else "") for o in orders)
+                         + " vs p; grey: histogram of p", fontsize=10)
         fig.tight_layout()
         fname = outname.replace('{group}', base)
         fig.savefig(fname, dpi=130)

@@ -8,6 +8,7 @@ Rows = channels; per cycle three figures:
   <prefix>_OmB_<tag>_<cycle>     O-B before BC | O-B after BC (one colour range per channel)
                                  | |O-B after| - |O-B before| (own range; < 0: BC brought
                                  the model closer to the observation)
+  (tents <base>_tent_<j>: one figure, cloud effect p | sum beta_j T_j(p) | total)
   <prefix>_term-<name>_<tag>_<cycle>   one figure per predictor <name>:
                                  O-B before BC | predictor value p | beta * p | total
                                  correction (beta * p and total share one colour range);
@@ -184,8 +185,10 @@ def group_orders(names):
     a trailing _order_<N> (UFO / VarBC naming of powers) form one group, sorted by order"""
     groups = {}
     for k, n in enumerate(names):
+        mt = re.fullmatch(r"(.+_tent)_(\d+)", n)        # tents <base>_tent_<j>: one group
         m = re.fullmatch(r"(.+)_order_(\d+)", n)
-        base, order = (m.group(1), int(m.group(2))) if m else (n, 1)
+        base, order = ((mt.group(1), int(mt.group(2))) if mt else
+                       (m.group(1), int(m.group(2))) if m else (n, 1))
         groups.setdefault(base, []).append((k, n, order))
     return [(b, sorted(v, key=lambda t: t[2])) for b, v in groups.items()]
 
@@ -357,7 +360,13 @@ def main():
             k0, name0, _ = members[0]
             ks = [k for k, _, _ in members]
             PRED = ("pred", False, ("pred_range", name0), pcfg.get("cmap_pred", "viridis"), "")
-            if len(members) == 1:
+            if base.endswith("_tent"):
+                tlabel = f"Σ β·T  {base} ({len(members)} tents)"
+                ttitle = (f"{len(members)} tents {base}: cloud effect p and correction "
+                          "Σ β_j T_j(p)")
+                PRED = ("pred", False, ("pred_range", base), pcfg.get("cmap_pred", "viridis"), "")
+                name0 = base[:-len("_tent")] + " (cloud effect of the tents)"
+            elif len(members) == 1:
                 tlabel, ttitle = f"β·p  {name0}", f"predictor {name0}: value p and correction β·p"
             else:
                 orders = " + ".join(f"β{o}·p{'' if o == 1 else '^' + str(o)}" for _, _, o in members)

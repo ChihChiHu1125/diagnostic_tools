@@ -58,6 +58,7 @@ Usage:
 """
 import copy
 import os
+import re
 import sys
 import textwrap
 import time
@@ -356,6 +357,56 @@ def _offline_ca_cloud(p):
     return cloud
 
 
+_TENT_KEYS = ("n", "max", "_j", "power")
+
+
+def _offline_tent_cloud(p):
+    """CA settings of a tent predictor (cloud defaults to model, as offline_bias_estimate)"""
+    q = {k: v for k, v in p.items() if k not in _TENT_KEYS}
+    q.setdefault("cloud", "model")
+    return q
+
+
+def _offline_ca_name(q):
+    """default name of a computed CA predictor (as offline_bias_estimate)"""
+    m, bclr = _offline_ca_bclr(q)
+    power = int(q.get("power", 1))
+    cloud = _offline_ca_cloud(q)
+    order = f"_order_{power}" if power != 1 else ""
+    legacy = (f"ca_{m}" + ("_fixedBclr" if m == "S26" and bclr == "fixed" else "")
+              + (f"_{cloud}" if cloud != "both" else "") + order)
+    name = ("SymmCldImpact" + order if cloud == "both" and m in ("O14", "H16") else
+            "ModelCldImpact" + order if cloud == "model" else legacy)
+    return name, legacy
+
+
+def _offline_tent_items(p, name=None):
+    """[(name_j, ("tent", params_j))] of one tent item: n tents <cloud name>_tent_<j>"""
+    if "n" not in p or "max" not in p:
+        raise ValueError("bias.offline.predictors: tent needs n and max (per channel)")
+    if "power" in p:
+        raise ValueError("bias.offline.predictors: no power for tents")
+    base = name or _offline_ca_name(_offline_tent_cloud(p))[0] + "_tent"
+    return [(f"{base}_{j}", ("tent", dict(p, _j=j))) for j in range(1, int(p["n"]) + 1)]
+
+
+def _offline_tent_max(p, chan_list):
+    mx = p["max"]
+    if isinstance(mx, dict):
+        mx = {int(k): float(v) for k, v in mx.items()}
+        return np.array([mx.get(ch, np.nan) for ch in chan_list])[None, :]
+    return np.full((1, len(chan_list)), float(mx))
+
+
+def tent_basis(x, j, n, xmax):
+    """tent j (1..n): 1 - |x - c_j| / d, c_j = j d, d = xmax / n; the last tent rises from
+    c_(n-1) to xmax and stays 1 above (Hu & Tong 2026, eqs. 11-13; as offline_bias_estimate)"""
+    d = xmax / n
+    if j < n:
+        return np.maximum(0.0, 1.0 - np.abs(x - j * d) / d)
+    return np.clip((x - (n - 1) * d) / d, 0.0, 1.0)
+
+
 def offline_predictors(cfg, coef_names):
     """[(coefficient name, source)]; source = obsout variable (str) or ('ca', params)"""
     spec = offline_settings(cfg).get("predictors")
@@ -367,20 +418,18 @@ def offline_predictors(cfg, coef_names):
             p = dict(item)
             kind = str(p.pop("compute")).lower()
             name = p.pop("name", None)
+            if kind == "tent":
+                out += _offline_tent_items(p, name)
+                continue
             if kind != "ca":
                 raise ValueError(f"bias.offline.predictors: unknown computed predictor '{kind}' "
-                                 "(available: ca)")
+                                 "(available: ca, tent)")
             m, bclr = _offline_ca_bclr(p)
             power = int(p.get("power", 1))
-            cloud = _offline_ca_cloud(p)
-            legacy = (f"ca_{m}" + ("_fixedBclr" if m == "S26" and bclr == "fixed" else "")
-                      + (f"_{cloud}" if cloud != "both" else "")
-                      + (f"_order_{power}" if power != 1 else ""))
+            default, legacy = _offline_ca_name(p)
             if name is None:
                 # as offline_bias_estimate: UFO names SymmCldImpact / ModelCldImpact
-                order = f"_order_{power}" if power != 1 else ""
-                name = ("SymmCldImpact" + order if cloud == "both" and m in ("O14", "H16") else
-                        "ModelCldImpact" + order if cloud == "model" else legacy)
+                name = default
                 if name != legacy:
                     _OFFLINE_LEGACY[str(name)] = legacy
             out.append((str(name), ("ca", p)))
@@ -473,10 +522,25 @@ def offline_check(cfg, experiment, channels):
     return path, chans, beta, preds, shift
 
 
+def _short_names(names):
+    """tents <base>_tent_1 ... _tent_n shown as <base>_tent_1…n"""
+    out, tents = [], {}
+    for n in names:
+        m = re.fullmatch(r"(.+_tent)_(\d+)", n)
+        if m:
+            if m.group(1) not in tents:
+                tents[m.group(1)] = []
+                out.append(m.group(1))
+            tents[m.group(1)].append(int(m.group(2)))
+        else:
+            out.append(n)
+    return [f"{n}_{min(tents[n])}…{max(tents[n])}" if n in tents else n for n in out]
+
+
 def offline_text(cfg):
     o = offline_settings(cfg)
-    names = [n for n, _ in offline_predictors(cfg, [])] if o.get("predictors") is not None \
-        else ["all in file"]
+    names = _short_names([n for n, _ in offline_predictors(cfg, [])]) \
+        if o.get("predictors") is not None else ["all in file"]
     tl = ", tlapmean updated" if (o.get("tlapmean") or {}).get("output") else ""
     return f"offline β ({os.path.basename(str(o['satbias']))}) × predictors ({', '.join(names)}){tl}"
 
@@ -484,7 +548,7 @@ def offline_text(cfg):
 def offline_terms(f, cfg, with_values=False):
     """[(coefficient name, beta_k * p_k as (nlocs, nchans) in obsout channel order)] with
     the coefficients of bias.offline (experiment / cycle from cfg _experiment / _cycle);
-    with_values: [(name, beta_k * p_k, p_k)]"""
+    with_values: [(name, beta_k * p_k, p_k)], for a tent the cloud effect instead of p_k"""
     sb, chans, beta, preds, shift = offline_check(cfg, cfg.get("_experiment", ""), [])
     chan_list = [int(c) for c in f["Channel"][:]]
     nch = len(chan_list)
@@ -493,9 +557,17 @@ def offline_terms(f, cfg, with_values=False):
     def coef(name):     # per obsout channel; NaN for channels not in the satbias file
         return np.array([beta[name][j] if j is not None else np.nan for j in idx])
 
-    values = {}
+    values, proxy, cache = {}, {}, {}
     for name, src in preds:
-        if isinstance(src, tuple):
+        if isinstance(src, tuple) and src[0] == "tent":
+            q = _offline_tent_cloud(src[1])
+            key = tuple(sorted((k, str(v)) for k, v in q.items()))
+            if key not in cache:                    # the cloud effect once for all tents
+                cache[key] = _offline_ca(f, q, cfg, chan_list)
+            proxy[name] = cache[key]
+            values[name] = tent_basis(cache[key], int(src[1]["_j"]), int(src[1]["n"]),
+                                      _offline_tent_max(src[1], chan_list))
+        elif isinstance(src, tuple):
             values[name] = _offline_ca(f, src[1], cfg, chan_list)
         else:
             values[name] = _offline_read_var(f, src, nch)
@@ -509,7 +581,8 @@ def offline_terms(f, cfg, with_values=False):
             if "lapseRate_order_2" in values:
                 values["lapseRate_order_2"] = t ** 2
     if with_values:
-        return [(name, values[name] * coef(name)[None, :], values[name]) for name, _ in preds]
+        return [(name, values[name] * coef(name)[None, :], proxy.get(name, values[name]))
+                for name, _ in preds]
     return [(name, values[name] * coef(name)[None, :]) for name, _ in preds]
 
 

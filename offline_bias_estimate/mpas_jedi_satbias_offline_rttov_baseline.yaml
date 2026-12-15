@@ -75,6 +75,18 @@ groups:
 #   - {compute: ca, method: H16, power: 2}                       -> SymmCldImpact_order_2
 #   - {compute: ca, method: H16, cloud: model}                   -> ModelCldImpact
 #   - {compute: ca, method: O14, cloud: model, power: 2}         -> ModelCldImpact_order_2
+#   compute: tent piecewise tent functions of the cloud effect (Hu & Tong 2026, JAMES Part II,
+#                 eqs. 11-13), evenly spaced: n tents, centres c_j = j * max / n, half width
+#                 max / n; the last tent rises from c_(n-1) to max and stays 1 above; all are
+#                 0 at clear sky (the constant takes that). One item -> n predictors
+#                 <name>_tent_1 ... <name>_tent_n. Settings:
+#                   n: 7                          number of tents (same for all channels)
+#                   max: {8: 7.0, 9: 14.0, 10: 21.0, 13: 70.0}   [K] per channel (or one value)
+#                   method, s26_bclr, clear_sky_group, fixed_bclr, cloud   as for ca, but
+#                   cloud defaults to model; no power
+#                 default name: <ca name>_tent_<j>, e.g. ModelCldImpact_tent_1 (not in UFO yet)
+#   - {compute: tent, method: H16, n: 7, max: {8: 7.0, 9: 14.0, 10: 21.0, 13: 70.0}}
+#                                                  -> ModelCldImpact_tent_1 ... _tent_7
 #   Observations with no valid value (e.g. missing ClearSkyHofX) are not used.
 #   NOTE: UFO does not know computed predictors: their coefficients are for offline use
 #   (e.g. a bias source in plot_omb_binned), not for a JEDI satbias input as they are.
@@ -105,6 +117,7 @@ predictors:
 
 # Correction curve of predictors with powers (<name>, <name>_order_2, ...; <name> itself
 # needed), e.g. ModelCldImpact + _order_2 + _order_3: per channel sum beta_k p^k vs p with the
+# (tents: sum beta_j T_j(p) vs the cloud effect p, nodes (c_j, beta_j) marked)
 # new coefficients (dashed: satbias_input), the binned mean of O-B minus the other predictors'
 # correction (what this group fits; unweighted) and the histogram of p (grey, log).
 correction_curve:
