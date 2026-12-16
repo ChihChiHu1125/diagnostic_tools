@@ -143,6 +143,22 @@ density:
   omb_range: x             # x -> [-hi, hi] of x_range; or [lo, hi] / {channel: [lo, hi]}
   min_count: 20            # conditional means in x bins with at least this many obs
 
+# Boxplot (as plot_omb_dist plot.boxplot, Okamoto 2017 Fig. 11) of the observations used in the
+# fit, one column per channel: row 1 O, B before BC, B after BC; row 2 O-B before / after BC
+# (B = hofx - bias, after BC = B + sum beta p with the new beta). Needs a second reading of the
+# files (shared with density after_bc). Quartiles / whiskers from fixed histograms of bin_width
+# (values outside the hist ranges go to the end bins and are counted); mean / SD / min / max exact.
+boxplot:
+  file: omb_boxplot_{instrument}.png   # in satbias_output.dir; null = off
+  channels: null           # null = all channels with observations; or e.g. [8, 9, 10, 13]
+  whis: 1.5                # whiskers at whis x IQR
+  show_minmax: false       # true: dots at min / max beyond the whiskers (can stretch the axis)
+  bin_width: 0.05          # K, histogram bins for the quartiles
+  bt_hist_range: [100, 350]
+  omb_hist_range: [-150, 150]
+  # bt_ylim: [180, 310]    # [lo, hi] or {channel: [lo, hi]}
+  # omb_ylim: [-30, 30]
+
 # Observation error for R = diag(err^2)
 #   source: file -> obsout error group (groups.err, e.g. EffectiveError)
 #           ramp -> piecewise-linear in the cloud effect CA, parameters per channel below
