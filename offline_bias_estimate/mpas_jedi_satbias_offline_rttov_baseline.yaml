@@ -4,7 +4,7 @@
 # Templates in satbias_output / tlapmean paths: {expname_tag} {instrument} {type},
 # and {output_dir} (= satbias_output.dir, after formatting)
 
-expname_tag: rttov_baseline_caH16_constant_modeltent_cloud_consistent
+expname_tag: rttov_baseline_caH16_constant_symtent_cloud_consistent
 
 instruments: [ahi-cld_himawari9]
 
@@ -110,8 +110,8 @@ predictors:
  # - {compute: ca, method: H16, cloud: model, power: 3}
  # - {compute: ca, method: H16, cloud: model, power: 4}
  # - {compute: ca, method: H16, cloud: model, power: 5}
-  - {compute: tent, method: H16, cloud: model, n: 20, max: {8: 40.0, 9: 55.0, 10: 65.0, 13: 100.0}}
- # - {compute: tent, method: H16, cloud: both, n: 20, max: {8: 40.0, 9: 55.0, 10: 65.0, 13: 100.0}}
+ # - {compute: tent, method: H16, cloud: model, n: 20, max: {8: 40.0, 9: 55.0, 10: 65.0, 13: 100.0}}
+  - {compute: tent, method: H16, cloud: both, n: 20, max: {8: 40.0, 9: 55.0, 10: 65.0, 13: 100.0}}
  #- symmetricCloudImpactIRPredictor
  #- symmetricCloudImpactIR_order_2Predictor
  #- symmetricCloudImpactIR_order_3Predictor
@@ -206,6 +206,7 @@ data_selection:
     method: H16
     fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}
     threshold: {8: 5.0, 9: 5.0, 10: 5.0, 13: 5.0}
+    require_clear_warmest: false
  #- name: only_clear_clear
  #   method: H16
  #   fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}

@@ -17,7 +17,7 @@ lead: 0
 experiment: hucc_hofx_forecast_H-rttov-baranQiQs_3km_for_baseline
 
 # one figure set per cycle: a list, or {start, end, interval_hours}
-cycles: [2024091700]
+cycles: [2024092500]
 
 channels: [8]   # rows of the figures
 
