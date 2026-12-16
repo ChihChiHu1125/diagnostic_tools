@@ -4,7 +4,7 @@
 # Templates in satbias_output / tlapmean paths: {expname_tag} {instrument} {type},
 # and {output_dir} (= satbias_output.dir, after formatting)
 
-expname_tag: rttov_baseline_caH16_constant_thickness_symtent_cloud_consistent
+expname_tag: rttov_baseline_caH16_constant_symtent_cloud_consistent
 
 instruments: [ahi-cld_himawari9]
 
@@ -103,8 +103,8 @@ hofx_includes_bias: true
 #                    symmetricCloudImpactIR_order_3Predictor]
 predictors:
   - constantPredictor
-  - thickness_200_50hPaPredictor
-  - thickness_850_300hPaPredictor
+ # - thickness_200_50hPaPredictor
+ # - thickness_850_300hPaPredictor
  # - {compute: ca, method: H16, cloud: model}
  # - {compute: ca, method: H16, cloud: model, power: 2}
  # - {compute: ca, method: H16, cloud: model, power: 3}
@@ -141,7 +141,7 @@ correction_curve:
 # per x bin, row 2 after BC (after_bc: true reads the obsout files a second time).
 density:
   file: omb_density_{instrument}.png   # in satbias_output.dir; null = off
-  after_bc: true           # O-B after BC row (doubles the reading time); false = before only
+  after_bc: false           # O-B after BC row (doubles the reading time); false = before only
   x: null                  # cloud amount: {method, cloud, s26_bclr, clear_sky_group, fixed_bclr}
                            # as a ca predictor; null = obs_error.ca (cloud: both), or O14 if
                            # obs_error.source is file; e.g. {method: H16, cloud: model}
