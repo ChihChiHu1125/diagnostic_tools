@@ -7,8 +7,12 @@
 #
 # usage: python rescale_satbias_error.py rescale_satbias_error.yaml
 
-input:  /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_modeltent_cloud_consistent/satbias_ahi-cld_himawari9.h5
-output: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_modeltent_cloud_consistent/satbias_ahi-cld_himawari9_rescaled.h5
+# input / output / csv may use {exp_tag}, {dir} or any other top-level text below
+exp_tag: rttov_baseline_caH16_constant_modeltent_cloud_consistent
+dir: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate
+
+input:  "{dir}/{exp_tag}/satbias_ahi-cld_himawari9.h5"
+output: "{dir}/{exp_tag}/satbias_ahi-cld_himawari9_rescaled.h5"
                              # must differ from input (input is never overwritten)
 
 target:
@@ -23,4 +27,5 @@ channels: null               # null = every channel in the file; or a list, e.g.
 skip_variance_above: 1.0e+10 # channels whose target variance is above this (still the prior,
                              # e.g. 1e20: no observations) are copied unchanged, with a warning
 
-csv: null                    # optional table: scale and variances before/after per channel
+csv: null                    # optional table: scale and variances before/after per channel,
+                             # e.g. "{dir}/{exp_tag}/rescale_ahi-cld_himawari9.csv"

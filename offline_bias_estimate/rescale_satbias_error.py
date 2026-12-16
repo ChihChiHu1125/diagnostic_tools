@@ -20,6 +20,9 @@ Channels are left unchanged (with a warning) where the target variance is not a 
 positive number below skip_variance_above (e.g. still the prior 1e20: no observations), and
 channels without a target value or not listed in `channels`.
 
+Paths (input, output, csv) may use {exp_tag}, {dir} and any other top-level text or number
+of the yaml as placeholders, e.g. input: "{dir}/{exp_tag}/satbias_ahi.h5".
+
 usage: python rescale_satbias_error.py rescale_satbias_error.yaml
 """
 import csv
@@ -64,12 +67,26 @@ def target_variance(target, channels):
     return var
 
 
+def fill_paths(cfg, fname):
+    '''input / output / csv with {name} replaced by the top-level text / number `name`'''
+    keys = {k: v for k, v in cfg.items() if isinstance(v, (str, int, float)) and not
+            isinstance(v, bool) and k not in ('input', 'output', 'csv')}
+    for key in ('input', 'output', 'csv'):
+        if isinstance(cfg.get(key), str):
+            try:
+                cfg[key] = cfg[key].format(**keys)
+            except KeyError as e:
+                raise KeyError(f"{key} in {fname} uses {{{e.args[0]}}}, which is not a top-level "
+                               f"key of the yaml (available: {sorted(keys)})") from None
+
+
 def main(fname):
     with open(fname) as fh:
         cfg = yaml.safe_load(fh)
     for key in ('input', 'output', 'target'):
         if key not in cfg:
             raise KeyError(f"'{key}' is required in {fname}")
+    fill_paths(cfg, fname)
     fin, fout = cfg['input'], cfg['output']
     if os.path.abspath(fin) == os.path.abspath(fout):
         raise ValueError("output must differ from input (the input file is not overwritten)")
