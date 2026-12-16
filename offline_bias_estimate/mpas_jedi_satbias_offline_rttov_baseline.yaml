@@ -43,6 +43,13 @@ groups:
   bias: ObsBias
   err:  EffectiveError
 
+# Model BT without bias correction B (O - B fitted; also in CA, obs error and data selection):
+#   true:  B = hofx - <groups.bias>   (JEDI default: hofx = H(x) + ObsBias)
+#   false: B = hofx                   (hofx written without the bias)
+# Same meaning as bias.hofx_includes_bias of plot_omb_binned / plot_bias_spatial: keep them
+# equal. The mean of <groups.bias> over the selected obs is printed after reading.
+hofx_includes_bias: true
+
 # Predictors, two kinds, mixed freely in one list ("all" = every *Predictor group in the file):
 # (1) read from the obsout file, by full variable name (a group, e.g. constantPredictor, or a
 #     path such as MetaData/sensorZenithAngle)
@@ -176,7 +183,8 @@ satbias_output:
 #   qc_pass                                   QC flag == 0
 #   cloud_consistent   threshold, method, clear_sky_group, fixed_bclr, require_clear_warmest
 #                        |max(Bclr - O, 0) - max(Bclr - B, 0)| < threshold
-#                        (+ Bclr >= max(O, B) if require_clear_warmest, default true)
+#                        (+ Bclr >= max(O, B) if require_clear_warmest; default true for O14,
+#                         false for H16, where it would drop every point warmer than btlim)
 #   only_clear_clear   threshold, method, clear_sky_group, fixed_bclr
 #                        |O - Bclr| < threshold and |B - Bclr| < threshold
 #   variable_range     var, min, max          e.g. {name: variable_range, var: MetaData/sensorZenithAngle, max: 60}
