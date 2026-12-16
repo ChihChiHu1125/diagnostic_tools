@@ -103,7 +103,8 @@ predictors:
  # - {compute: ca, method: H16, cloud: model, power: 3}
  # - {compute: ca, method: H16, cloud: model, power: 4}
  # - {compute: ca, method: H16, cloud: model, power: 5}
-  - {compute: tent, method: H16, n: 10, max: {8: 40.0, 9: 55.0, 10: 65.0, 13: 100.0}}
+  - {compute: tent, method: H16, cloud: model, n: 20, max: {8: 40.0, 9: 55.0, 10: 65.0, 13: 100.0}}
+ # - {compute: tent, method: H16, cloud: both, n: 20, max: {8: 40.0, 9: 55.0, 10: 65.0, 13: 100.0}}
  #- symmetricCloudImpactIRPredictor
  #- symmetricCloudImpactIR_order_2Predictor
  #- symmetricCloudImpactIR_order_3Predictor
