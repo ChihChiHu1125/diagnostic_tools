@@ -74,6 +74,8 @@ def register_criterion(name):
         return func
     return decorator
 
+NO_BIAS = '__no_bias__'      # groups['bias'] when hofx_includes_bias is false: zeros
+
 class FileContext():
     '''Read access to one obsout file, handed to every data selection criterion.'''
     def __init__(self, hdf5, groups, channels):
@@ -85,6 +87,10 @@ class FileContext():
     def read(self, name):
         # name is a group (its first variable is read, as each obsout group holds one variable)
         # or a full variable path, e.g. "MetaData/cloudType"
+        if name == NO_BIAS:                 # hofx without bias: B = hofx (bias 0)
+            if name not in self._cache:
+                self._cache[name] = np.zeros_like(self.read(self.groups['obs']), dtype=np.float64)
+            return self._cache[name]
         if name not in self._cache:
             obj = self.hdf5[name]
             if isinstance(obj, h5py.Group):
@@ -594,6 +600,8 @@ class ObsoutReader():
         self.monitor = []                           # set by set_monitor
         self.monitor_rows = []                      # (cycle, predictor, channel, n, mean, std)
         self.curves = []                            # set by set_curves
+        nch = len(self.channels)
+        self.fbias = dict(n=np.zeros(nch), s=np.zeros(nch), sa=np.zeros(nch))   # file ObsBias
 
     def set_curves(self, spec):
         '''correction_curve: for predictors with powers (<name>, <name>_order_2, ...), keep per
@@ -715,6 +723,9 @@ class ObsoutReader():
                 sel = sel[:, None]
             mask &= sel
         values = {key: ctx.read2d(key).astype(np.float64) for key in self.file_keys}
+        bf = self.groups.get('bias_file')
+        if bf and bf in f:
+            values['__file_bias__'] = ctx.read2d(bf).astype(np.float64)
         for v in values.values():
             # O, hofx, bias and file predictors: drop fill values (float fill -3.4e38)
             mask &= np.isfinite(v) & (np.abs(v) < FILL_ABS_MAX)
@@ -766,6 +777,12 @@ class ObsoutReader():
             a['serr'] += e.sum()
             if self.curves:
                 self._curve_add(P, d, ich, values, sel)
+            if '__file_bias__' in values:
+                fb = values['__file_bias__'][sel, ich]
+                fb = fb[np.isfinite(fb) & (np.abs(fb) < FILL_ABS_MAX)]
+                self.fbias['n'][ich] += fb.size
+                self.fbias['s'][ich] += fb.sum()
+                self.fbias['sa'][ich] += np.abs(fb).sum()
             for name in self.monitor:
                 x = P[self.predictorNames.index(name)]
                 mstats[(name, self.channels[ich])] = (x.size, x.mean(), x.std())
@@ -775,6 +792,18 @@ class ObsoutReader():
               f"(location x channel): {fname}", flush=True)
         if self.monitor:
             self._monitor_line(label or fname, mstats)
+
+    def bias_summary(self, includes):
+        '''mean ObsBias of the files over the selected observations, and how B was formed'''
+        bf = self.groups.get('bias_file')
+        f = self.fbias
+        parts = [f"ch{ch} {f['s'][i]/f['n'][i]:.4g} (|.| {f['sa'][i]/f['n'][i]:.4g})"
+                 for i, ch in enumerate(self.channels) if f['n'][i] > 0]
+        form = f"B = hofx - {bf}" if includes else "B = hofx (hofx_includes_bias: false)"
+        print(f"{bf} in the obsout files, mean over the selected obs: " +
+              ("  ".join(parts) if parts else "not read") + f";  {form}")
+        if not includes and any(f['sa'][i] > 0 for i in range(len(self.channels))):
+            print(f"Note: {bf} is not zero but not used (hofx_includes_bias: false)")
 
     def update_tlapmean(self, fnames, tlapmean_input, tlapmean_output, instrument):
         # the lapseRate predictor in obsout is (tlapse - tlapmean_input): restore tlapse,
@@ -1107,6 +1136,12 @@ def load_config(fname):
         raise ValueError(f"obsout.type must be one of {list(DEFAULT_GROUPS)}")
     groups = dict(DEFAULT_GROUPS[obs['type']])
     groups.update(cfg.get('groups') or {})
+    # B without bias correction = hofx - bias group (JEDI default: hofx = H(x) + ObsBias), or
+    # hofx itself when hofx_includes_bias is false (as bias.hofx_includes_bias of the plot tools)
+    cfg['hofx_includes_bias'] = bool(cfg.get('hofx_includes_bias', True))
+    groups['bias_file'] = groups['bias']
+    if not cfg['hofx_includes_bias']:
+        groups['bias'] = NO_BIAS
     cfg['groups'] = groups
     if isinstance(cfg['instruments'], str):
         cfg['instruments'] = [cfg['instruments']]
@@ -1190,6 +1225,7 @@ def run_instrument(cfg, instrument):
     for fname, cycle in zip(obsout_fnames, obsout_cycles):
         obsout.add_file(fname, cycle)
     obsout.monitor_summary()
+    obsout.bias_summary(cfg['hofx_includes_bias'])
     if obsout.monitor:
         mname = _none_if_null(out.get('predictor_stats', 'predictor_stats_{instrument}.csv'))
         if mname:

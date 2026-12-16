@@ -45,6 +45,13 @@ groups:
   bias: ObsBias
   err:  EffectiveError
 
+# Model BT without bias correction B (O - B fitted; also in CA, obs error and data selection):
+#   true:  B = hofx - <groups.bias>   (JEDI default: hofx = H(x) + ObsBias)
+#   false: B = hofx                   (hofx written without the bias)
+# Same meaning as bias.hofx_includes_bias of plot_omb_binned / plot_bias_spatial: keep them
+# equal. The mean of <groups.bias> over the selected obs is printed after reading.
+hofx_includes_bias: true
+
 # Predictors, two kinds, mixed freely in one list ("all" = every *Predictor group in the file):
 # (1) read from the obsout file, by full variable name (a group, e.g. constantPredictor, or a
 #     path such as MetaData/sensorZenithAngle)
