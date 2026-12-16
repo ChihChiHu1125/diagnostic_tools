@@ -1,0 +1,26 @@
+# rescale_satbias_error.py: rescale the coefficient error variances of a satbias h5 so the
+# target predictor gets the chosen error; the other predictors are scaled by the same factor
+# per channel, so their ratio to the target is unchanged. Coefficients are not changed.
+#
+# The satbias file stores VARIANCES (BiasCoefficientErrors); the output does too.
+#   s[ch] = target variance / variance of target.predictor in ch;  every variance *= s[ch]
+#
+# usage: python rescale_satbias_error.py rescale_satbias_error.yaml
+
+input:  /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_modeltent_cloud_consistent/satbias_ahi-cld_himawari9.h5
+output: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_modeltent_cloud_consistent/satbias_ahi-cld_himawari9_rescaled.h5
+                             # must differ from input (input is never overwritten)
+
+target:
+  predictor: constant        # name in the file (BiasCoefficientErrors/<name>)
+  # exactly one of std / variance; one value for every channel (default) or {channel: value}
+  std: 0.1                   # standard deviation after rescaling (written as std^2 = 1e-2)
+  # std: {8: 0.1, 9: 0.1, 10: 0.2, 13: 0.2}
+  # variance: 1.0e-2         # or the variance itself
+
+channels: null               # null = every channel in the file; or a list, e.g. [8, 9, 10, 13]
+                             # (other channels are copied unchanged)
+skip_variance_above: 1.0e+10 # channels whose target variance is above this (still the prior,
+                             # e.g. 1e20: no observations) are copied unchanged, with a warning
+
+csv: null                    # optional table: scale and variances before/after per channel
