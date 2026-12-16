@@ -605,6 +605,7 @@ class ObsoutReader():
         self.monitor = []                           # set by set_monitor
         self.monitor_rows = []                      # (cycle, predictor, channel, n, mean, std)
         self.curves = []                            # set by set_curves
+        self.dens = None                            # set by set_density
         nch = len(self.channels)
         self.fbias = dict(n=np.zeros(nch), s=np.zeros(nch), sa=np.zeros(nch))   # file ObsBias
 
@@ -662,6 +663,96 @@ class ObsoutReader():
             for j, k in enumerate(keys):
                 b = st['bins'].setdefault(int(k), [0, 0.0, np.zeros(P.shape[0])])
                 b[0] += int(n[j]); b[1] += sd[j]; b[2] += sP[:, j]
+
+    def set_density(self, spec):
+        '''density: 2-D histogram of (cloud amount x, O-B) of the observations used in the fit,
+           per channel, on fixed bins; also per x bin n, sum d, sum P for the conditional mean
+           of O-B before and after BC (after: d - beta P, known from the sums)'''
+        spec = spec or {}
+        if _none_if_null(spec.get('file')) is None:
+            return
+        om = self.obs_error
+        if spec.get('x') is not None:
+            xp = dict(spec['x'])
+        elif getattr(om, 'method', None) is not None:          # obs_error.ca (source: ramp)
+            xp = dict(method=om.method, clear_sky_group=om.clear_sky_group,
+                      fixed_bclr=om.fixed_bclr,
+                      s26_bclr=om.bclr if om.method == 'S26' else 'clear_sky_hofx')
+        else:
+            xp = {}
+        xp.setdefault('cloud', 'both')
+        unknown = set(xp) - {'method', 'cloud', 's26_bclr', 'clear_sky_group', 'fixed_bclr'}
+        if unknown:
+            raise ValueError(f"density.x: unknown keys {sorted(unknown)} (method, cloud, s26_bclr, "
+                             "clear_sky_group, fixed_bclr)")
+        ca_settings(xp, 'density.x')                # check the settings early
+        bw = float(spec.get('bin_width', 1.0))
+
+        def rng(v, ch, where, default):
+            v = default if v is None else v
+            v = v.get(ch, v.get(str(ch))) if isinstance(v, dict) else v
+            if v is None:
+                return None
+            lo, hi = float(v[0]), float(v[1])
+            if not hi > lo:
+                raise ValueError(f"{where} for channel {ch}: [lo, hi] with hi > lo")
+            return lo, hi
+        npred = len(self.predictorNames)
+        self.dens = dict(x=xp, bw=bw, min_count=int(spec.get('min_count', 20)),
+                         after_bc=bool(spec.get('after_bc', True)), ch={})
+        for ich, ch in enumerate(self.channels):
+            xr = rng(spec.get('x_range'), ch, 'density.x_range', [0.0, 60.0])
+            if xr is None:
+                continue
+            om_r = spec.get('omb_range', 'x')
+            yr = (-xr[1], xr[1]) if om_r in (None, 'x') else rng(om_r, ch, 'density.omb_range', None)
+            if yr is None:
+                yr = (-xr[1], xr[1])
+            xe = np.arange(xr[0], xr[1] + 0.5*bw, bw)
+            ye = np.arange(yr[0], yr[1] + 0.5*bw, bw)
+            nx, ny = len(xe) - 1, len(ye) - 1
+            self.dens['ch'][ich] = dict(xe=xe, ye=ye, H=np.zeros((nx, ny)), Ha=np.zeros((nx, ny)),
+                                        n=np.zeros(nx), sd=np.zeros(nx), sP=np.zeros((nx, npred)),
+                                        nmiss=0)
+        print(f"Density plot of O-B vs {_ca_name(dict(xp))} ({ca_text(*ca_settings(xp, 'density.x')[:3])}, "
+              f"cloud {xp['cloud']}), {bw:g} K bins, observations used in the fit"
+              + ("; O-B after BC from a second reading of the files" if self.dens['after_bc'] else ""))
+
+    def _dens_x(self, values, sel, ich):
+        x = values['__density_x__'][sel, ich]
+        return x, np.isfinite(x)
+
+    def _dens_add(self, P, d, ich, values, sel):
+        st = self.dens['ch'].get(ich)
+        if st is None:
+            return
+        x, ok = self._dens_x(values, sel, ich)
+        st['nmiss'] += int((~ok).sum())
+        x, d, P = x[ok], d[ok], P[:, ok]
+        st['H'] += np.histogram2d(x, d, bins=[st['xe'], st['ye']])[0]
+        xe = st['xe']
+        k = np.floor((x - xe[0])/self.dens['bw']).astype(np.int64)
+        inb = (k >= 0) & (k < len(xe) - 1)
+        k, nx = k[inb], len(xe) - 1
+        st['n'] += np.bincount(k, minlength=nx)
+        st['sd'] += np.bincount(k, weights=d[inb], minlength=nx)
+        for j in range(P.shape[0]):
+            st['sP'][:, j] += np.bincount(k, weights=P[j, inb], minlength=nx)
+
+    def add_file_after(self, fname, results):
+        '''second reading of one file: histogram of O-B after BC (d - beta P) for the density plot'''
+        g = self.groups
+        with h5py.File(fname, "r") as f:
+            values, err, mask = self._select(fname, f)
+        for ich, st in self.dens['ch'].items():
+            sel = mask[:, ich]
+            if not sel.any():
+                continue
+            P = self._predictors(values, sel, ich)
+            d = values[g['obs']][sel, ich] - values[g['hofx']][sel, ich] + values[g['bias']][sel, ich]
+            x, ok = self._dens_x(values, sel, ich)
+            r = d - np.asarray(results[ich]['beta']) @ P
+            st['Ha'] += np.histogram2d(x[ok], r[ok], bins=[st['xe'], st['ye']])[0]
 
     def set_monitor(self, names):
         '''monitor_predictors: per-file mean / std of these predictors over the selected
@@ -739,6 +830,9 @@ class ObsoutReader():
             values[key] = np.broadcast_to(v[:, None], err.shape) if v.ndim == 1 else v
             # e.g. no ClearSkyHofX / fixed_bclr for the point: not used
             mask &= np.isfinite(values[key])
+        if self.dens is not None:                  # x of the density plot (selection unchanged)
+            v = np.asarray(predictor_ca(ctx, **self.dens['x']), np.float64)
+            values['__density_x__'] = np.broadcast_to(v[:, None], err.shape) if v.ndim == 1 else v
         for base, (q, _, _) in getattr(self, 'curve_tent', {}).items():
             # cloud effect of a tent group (from the cache of predictor_tent)
             v = np.asarray(tent_proxy(ctx, q), np.float64)
@@ -782,6 +876,8 @@ class ObsoutReader():
             a['serr'] += e.sum()
             if self.curves:
                 self._curve_add(P, d, ich, values, sel)
+            if self.dens is not None:
+                self._dens_add(P, d, ich, values, sel)
             if '__file_bias__' in values:
                 fb = values['__file_bias__'][sel, ich]
                 fb = fb[np.isfinite(fb) & (np.abs(fb) < FILL_ABS_MAX)]
@@ -1110,6 +1206,106 @@ def plot_correction_curves(obsout, results, beta0, outname, instrument, min_coun
         print("Saved correction curve to", fname)
 
 
+OKAMOTO_COLORS = [                                   # as plot_omb_binned (Okamoto 2017)
+    "#1b1d5e", "#262f86", "#2e45a8", "#3560c4", "#3d7ad6", "#4b94df",
+    "#5aaee0", "#6cc5d4", "#86d2a6", "#a8d86c", "#cbdc3c", "#ecd82a",
+    "#f6ad25", "#f07b20", "#e2441c", "#b51d1d", "#7a1010",
+]
+
+def _smooth(H, passes=1):
+    '''3x3 box average repeated `passes` times (for the contours)'''
+    A = np.asarray(H, dtype=float)
+    for _ in range(int(passes)):
+        Q = np.pad(A, 1, mode='edge')
+        A = sum(Q[i:i + A.shape[0], j:j + A.shape[1]] for i in range(3) for j in range(3))/9.0
+    return A
+
+def plot_density(obsout, results, outname, instrument, nfiles):
+    '''density of (cloud amount, O-B) of the observations used in the fit, after Okamoto
+       (2017) as in plot_omb_binned: row 1 O-B before BC with its conditional mean and the mean
+       fitted correction per bin, row 2 (after_bc) O-B after BC with its conditional mean'''
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    import matplotlib.patheffects as pe
+    from matplotlib.colors import BoundaryNorm, LinearSegmentedColormap
+    D = obsout.dens
+    chans = [ich for ich, st in D['ch'].items() if st['H'].sum() > 0]
+    if not chans:
+        print("Note: no observations in the density bins: density plot skipped")
+        return
+    rows = ['before'] + (['after'] if D['after_bc'] else [])
+    cmap = LinearSegmentedColormap.from_list('okamoto', OKAMOTO_COLORS)
+    vmax = max(max(D['ch'][i]['H'].max(), D['ch'][i]['Ha'].max()) for i in chans)
+    lhi = max(np.ceil(np.log10(max(vmax, 10.0))), 1.0)
+    levels = np.arange(0.0, lhi + 0.125, 0.25)
+    norm = BoundaryNorm(levels, ncolors=cmap.N, clip=True)
+    clev = [float(v) for v in range(1, int(lhi))]
+    xq = _ca_name(dict(D['x']))
+    halo = [pe.Stroke(linewidth=3.2, foreground='w'), pe.Normal()]
+    ncol = len(chans)
+    fig, axes = plt.subplots(len(rows), ncol, figsize=(3.6*ncol + 0.8, 3.1*len(rows) + 1.2),
+                             squeeze=False, constrained_layout=True)
+    mesh = None
+    for ir, row in enumerate(rows):
+        for ic, ich in enumerate(chans):
+            ax, st, res = axes[ir][ic], D['ch'][ich], results[ich]
+            H = st['H'] if row == 'before' else st['Ha']
+            with np.errstate(divide='ignore'):
+                L = np.where(H > 0, np.log10(np.where(H > 0, H, 1.0)), np.nan)
+            xe, ye = st['xe'], st['ye']
+            mesh = ax.pcolormesh(xe, ye, L.T, cmap=cmap, norm=norm, rasterized=True)
+            if clev:
+                Hs = _smooth(H, 1)
+                Ls = np.where(Hs > 0, np.log10(np.where(Hs > 0, Hs, 1.0)), -1.0)
+                cs = ax.contour(0.5*(xe[:-1] + xe[1:]), 0.5*(ye[:-1] + ye[1:]), Ls.T, levels=clev,
+                                colors='k', linewidths=0.6, zorder=3.5)
+                if cs.levels.size:
+                    ax.clabel(cs, fmt=lambda v: f"{v:g}", fontsize=6, inline=True)
+            ax.axhline(0.0, ls=(0, (4, 3)), color='0.35', lw=0.7, zorder=3)
+            # conditional means per x bin from the sums (all selected obs in the bin)
+            xc = 0.5*(xe[:-1] + xe[1:])
+            ok = st['n'] >= D['min_count']
+            beta = np.asarray(res['beta'])
+            with np.errstate(invalid='ignore', divide='ignore'):
+                mb = np.where(ok, st['sd']/st['n'], np.nan)
+                corr = np.where(ok, (st['sP'] @ beta)/st['n'], np.nan)
+            if row == 'before':
+                ax.plot(xc, mb, color='k', lw=1.6, zorder=4, path_effects=halo,
+                        label='conditional mean O−B')
+                ax.plot(xc, corr, color='tab:red', lw=1.4, ls=(0, (5, 2)), zorder=4,
+                        path_effects=halo, label='mean fitted correction Σβp')
+                m, rms = res['omb_mean_before'], res['omb_rms_before']
+            else:
+                ax.plot(xc, mb - corr, color='k', lw=1.6, zorder=4, path_effects=halo,
+                        label='conditional mean O−B after BC')
+                m, rms = res['omb_mean_after'], res['omb_rms_after']
+            sd = np.sqrt(max(rms*rms - m*m, 0.0)) if np.isfinite(rms) else np.nan
+            inside = int(H.sum())
+            txt = (f"N={int(res['obs_num']):,} (in plot {inside:,})\nO−B mean={m:.2f}\n"
+                   f"O−B SD={sd:.2f}")
+            if st['nmiss']:
+                txt += f"\n(no {xq}: {st['nmiss']:,})"
+            ax.text(0.97, 0.03, txt, transform=ax.transAxes, va='bottom', ha='right', fontsize=7,
+                    zorder=5, bbox=dict(boxstyle='round', fc='white', ec='0.7', alpha=0.85))
+            ax.set_xlim(xe[0], xe[-1])
+            ax.set_ylim(ye[0], ye[-1])
+            ax.set_title(f"ch{obsout.channels[ich]}  O−B {'before' if row == 'before' else 'after'} BC",
+                         loc='left', fontsize=10)
+            ax.set_xlabel(f"{xq} [K]" if ir == len(rows) - 1 else '')
+            ax.set_ylabel('O−B [K]' if ic == 0 else '')
+            if ic == 0:
+                ax.legend(fontsize=6.5, loc='upper left', framealpha=0.85)
+    cb = fig.colorbar(mesh, ax=axes, shrink=0.85, pad=0.01)
+    cb.set_label(f"log10 number per {D['bw']:g} K × {D['bw']:g} K bin")
+    fig.suptitle(f"{instrument}: O−B vs {xq} ({ca_text(*ca_settings(dict(D['x']), 'density.x')[:3])}, "
+                 f"cloud {D['x']['cloud']}, without BC), observations used in the fit "
+                 f"(data_selection; unweighted counts), {nfiles} files", fontsize=10)
+    fig.savefig(outname, dpi=130)
+    plt.close(fig)
+    print("Saved density plot to", outname)
+
+
 # =========================================================
 # driver
 # =========================================================
@@ -1221,6 +1417,8 @@ def run_instrument(cfg, instrument):
     obsout.set_monitor(cfg.get('monitor_predictors'))
     ccfg = cfg.get('correction_curve') or {}
     obsout.set_curves(ccfg)
+    dcfg = cfg.get('density') or {}
+    obsout.set_density(dcfg)
     tlapmean = cfg.get('tlapmean') or {}
     if tlapmean.get('update', False):
         tlapmean_input = _none_if_null(tlapmean.get('input'))
@@ -1258,6 +1456,13 @@ def run_instrument(cfg, instrument):
         plot_correction_curves(obsout, bc.results, beta0,
                                os.path.join(output_dir, cname.format(**fmt_c)), instrument,
                                int(ccfg.get('min_count', 20)))
+    if obsout.dens is not None:
+        if obsout.dens['after_bc']:
+            print("Density plot: reading the files again for O-B after BC")
+            for fname in obsout_fnames:
+                obsout.add_file_after(fname, bc.results)
+        plot_density(obsout, bc.results, os.path.join(output_dir, dcfg['file'].format(**fmt)),
+                     instrument, len(obsout_fnames))
     bc.save(os.path.join(output_dir, out.get('h5', 'satbias_{instrument}.h5').format(**fmt)))
     csv_name = _none_if_null(out.get('csv'))
     if csv_name:
