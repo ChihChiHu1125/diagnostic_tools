@@ -182,7 +182,8 @@ satbias_output:
 #   qc_pass                                   QC flag == 0
 #   cloud_consistent   threshold, method, clear_sky_group, fixed_bclr, require_clear_warmest
 #                        |max(Bclr - O, 0) - max(Bclr - B, 0)| < threshold
-#                        (+ Bclr >= max(O, B) if require_clear_warmest, default true)
+#                        (+ Bclr >= max(O, B) if require_clear_warmest; default true for O14,
+#                         false for H16, where it would drop every point warmer than btlim)
 #   only_clear_clear   threshold, method, clear_sky_group, fixed_bclr
 #                        |O - Bclr| < threshold and |B - Bclr| < threshold
 #   variable_range     var, min, max          e.g. {name: variable_range, var: MetaData/sensorZenithAngle, max: 60}

@@ -161,15 +161,20 @@ def criterion_bt(ctx, method, clear_sky_group, fixed_bclr, where):
 
 @register_criterion('cloud_consistent')
 def cloud_consistent(ctx, threshold=5.0, method='O14', clear_sky_group=CRITERION_CLEAR_SKY_GROUP,
-                     fixed_bclr=None, require_clear_warmest=True, clear_bt_group=None):
+                     fixed_bclr=None, require_clear_warmest=None, clear_bt_group=None):
     '''Observation and model agree on the cloud impact: |cld_obs - cld_model| < threshold,
        cld = max(Bclr - BT, 0); optionally also Bclr >= max(obsBT, modelBT).
        threshold: one value or {channel: value}; Bclr follows method (O14 | H16).
+       require_clear_warmest defaults to true for O14 (BT warmer than the clear-sky BT is
+       not cloud) and false for H16 (Bclr is the fixed btlim: BT warmer than it has no cloud
+       effect, and requiring Bclr >= BT would drop every clear point).
        clear_bt_group is the old name of clear_sky_group.'''
     if clear_bt_group is not None:
         clear_sky_group = clear_bt_group
     o, b, c, valid = criterion_bt(ctx, method, clear_sky_group, fixed_bclr, 'cloud_consistent')
     thr = per_channel(threshold, ctx.channels, 'cloud_consistent.threshold')
+    if require_clear_warmest is None:
+        require_clear_warmest = str(method).upper() != 'H16'
     with np.errstate(invalid='ignore'):
         cld_obs   = np.maximum(c - o, 0)
         cld_model = np.maximum(c - b, 0)
