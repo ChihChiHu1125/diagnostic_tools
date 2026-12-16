@@ -147,7 +147,7 @@ density:
                            # obs_error.source is file; e.g. {method: H16, cloud: model}
   bin_width: 1.0           # K, both axes
   x_range: {8: [0, 45], 9: [0, 55], 10: [0, 65], 13: [0, 110]}   # [lo, hi] or {channel: [lo, hi]}; channels not listed: no panel
-  omb_range: x             # x -> [-hi, hi] of x_range; or [lo, hi] / {channel: [lo, hi]}
+  omb_range: {8: [-25, 25], 9: [-25, 25], 10: [-20, 20], 13: [-25, 25]}   # x -> [-hi, hi] of x_range; or [lo, hi] / {channel: [lo, hi]}
   min_count: 20            # conditional means in x bins with at least this many obs
 
 # Observation error for R = diag(err^2)
