@@ -8,11 +8,11 @@
 # usage: python rescale_satbias_error.py rescale_satbias_error.yaml
 
 # input / output / csv may use {exp_tag}, {dir} or any other top-level text below
-exp_tag: rttov_baseline_caH16_constant_modeltent_cloud_consistent
+exp_tag: rttov_baseline_caH16_constant_onlyclear
 dir: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate
 
 input:  "{dir}/{exp_tag}/satbias_ahi-cld_himawari9.h5"
-output: "{dir}/{exp_tag}/satbias_ahi-cld_himawari9_rescaled.h5"
+output: "{dir}/{exp_tag}/rescaled/satbias_ahi-cld_himawari9.h5"
                              # must differ from input (input is never overwritten)
 
 target:

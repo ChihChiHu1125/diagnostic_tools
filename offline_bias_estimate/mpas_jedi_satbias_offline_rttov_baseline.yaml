@@ -4,7 +4,7 @@
 # Templates in satbias_output / tlapmean paths: {expname_tag} {instrument} {type},
 # and {output_dir} (= satbias_output.dir, after formatting)
 
-expname_tag: rttov_baseline_caH16_constant_symtent_cloud_consistent
+expname_tag: rttov_baseline_caH16_constant_thickness_symtent_cloud_consistent
 
 instruments: [ahi-cld_himawari9]
 
@@ -103,8 +103,8 @@ hofx_includes_bias: true
 #                    symmetricCloudImpactIR_order_3Predictor]
 predictors:
   - constantPredictor
- # - thickness_200_50hPaPredictor
- # - thickness_850_300hPaPredictor
+  - thickness_200_50hPaPredictor
+  - thickness_850_300hPaPredictor
  # - {compute: ca, method: H16, cloud: model}
  # - {compute: ca, method: H16, cloud: model, power: 2}
  # - {compute: ca, method: H16, cloud: model, power: 3}
