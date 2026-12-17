@@ -55,6 +55,12 @@ def _plt():
     return plt
 
 
+def opt(spec, key, default):
+    '''spec[key], or default when it is left out or null (yaml `key: null` = default)'''
+    v = (spec or {}).get(key)
+    return default if v is None else v
+
+
 def _off(spec):
     return spec is None or off._none_if_null((spec or {}).get('file')) is None
 
@@ -211,7 +217,7 @@ class CloudCorrection():
 
     def plot(self, outname, instrument):
         plt = _plt()
-        min_count = int(self.spec.get('min_count', 20))
+        min_count = int(opt(self.spec, 'min_count', 20))
         chs = self.reader.channels
         for base, members in self.groups:
             idx = [k for k, _, _ in members]
@@ -297,15 +303,15 @@ class Density():
         self.x = check_ca(dict(spec['x']) if spec.get('x') is not None else ca_default(reader),
                           'density.x')
         self.x.setdefault('cloud', 'both')
-        self.bw = float(spec.get('bin_width', 1.0))
-        self.min_count = int(spec.get('min_count', 20))
-        self.after = bool(spec.get('after_bc', True))
+        self.bw = float(opt(spec, 'bin_width', 1.0))
+        self.min_count = int(opt(spec, 'min_count', 20))
+        self.after = bool(opt(spec, 'after_bc', True))
         self.ch = {}
         for ich, ch in enumerate(reader.channels):
-            xr = lo_hi(per_ch(spec.get('x_range', [0.0, 60.0]), ch), 'density.x_range')
+            xr = lo_hi(per_ch(opt(spec, 'x_range', [0.0, 60.0]), ch), 'density.x_range')
             if xr is None:
                 continue
-            om = spec.get('omb_range', 'x')
+            om = opt(spec, 'omb_range', 'x')
             yr = None if om in (None, 'x') else lo_hi(per_ch(om, ch), 'density.omb_range')
             yr = yr or (-xr[1], xr[1])
             xe = np.arange(xr[0], xr[1] + 0.5*self.bw, self.bw)
@@ -421,8 +427,8 @@ class Density():
 class OmbPdf():
     def __init__(self, spec, reader):
         self.spec, self.reader = spec, reader
-        self.norm = bool(spec.get('normalized', False))
-        self.bw = float(spec.get('bin_width', 0.1 if self.norm else 0.5))
+        self.norm = bool(opt(spec, 'normalized', False))
+        self.bw = float(opt(spec, 'bin_width', 0.1 if self.norm else 0.5))
         self.ch = {}
         for ich, ch in enumerate(reader.channels):
             r = lo_hi(per_ch(spec.get('range') or ([-8.0, 8.0] if self.norm else [-40.0, 40.0]),
@@ -455,9 +461,9 @@ class OmbPdf():
         if not chans:
             print("Note: no observations for omb_pdf: skipped")
             return
-        log_y = bool(self.spec.get('log_y', True))
-        clip = bool(self.spec.get('clip_to_edges', False))
-        ncol = int(self.spec.get('ncols', min(4, len(chans))))
+        log_y = bool(opt(self.spec, 'log_y', True))
+        clip = bool(opt(self.spec, 'clip_to_edges', False))
+        ncol = int(opt(self.spec, 'ncols', min(4, len(chans))))
         nrow = int(np.ceil(len(chans)/ncol))
         fig, axes = plt.subplots(nrow, ncol, figsize=(4.6*ncol, 3.9*nrow), squeeze=False)
         for ax in axes.flat[len(chans):]:
@@ -515,7 +521,7 @@ class Boxplot():
 
     def __init__(self, spec, reader):
         self.spec, self.reader = spec, reader
-        self.bw = float(spec.get('bin_width', 0.05))
+        self.bw = float(opt(spec, 'bin_width', 0.05))
         if not self.bw > 0:
             raise ValueError("boxplot.bin_width must be > 0")
         bt = lo_hi(spec.get('bt_hist_range') or [100.0, 350.0], 'boxplot.bt_hist_range')
@@ -577,8 +583,8 @@ class Boxplot():
     def plot(self, outname, instrument, nfiles):
         plt = _plt()
         spec = self.spec
-        whis = float(spec.get('whis', 1.5))
-        minmax = bool(spec.get('show_minmax', False))
+        whis = float(opt(spec, 'whis', 1.5))
+        minmax = bool(opt(spec, 'show_minmax', False))
         chs = self.reader.channels
         chans = [ich for ich in range(len(chs)) if self.ch[ich]['O']['n'] > 0]
         if spec.get('channels') is not None:
@@ -687,8 +693,8 @@ class OmbVsX():
 
     def plot(self, outname, instrument, nfiles):
         plt = _plt()
-        min_count = int(self.spec.get('min_count', 20))
-        show_sd = bool(self.spec.get('show_sd', False))
+        min_count = int(opt(self.spec, 'min_count', 20))
+        show_sd = bool(opt(self.spec, 'show_sd', False))
         chs = self.reader.channels
         for i, v in enumerate(self.vars):
             chans = [ich for ich in range(len(chs)) if (i, ich) in self.acc]
@@ -780,7 +786,7 @@ def map_color_range(pcfg, key, ch, arrays, symmetric):
     else:
         v = per_ch(pcfg.get(key), ch)
     if v is None:
-        return map_auto_range(arrays, float(pcfg.get('auto_pct', 99)), symmetric)
+        return map_auto_range(arrays, float(opt(pcfg, 'auto_pct', 99)), symmetric)
     if symmetric and np.isscalar(v):
         return -float(v), float(v)
     return float(v[0]), float(v[1])
@@ -837,7 +843,7 @@ def map_draw(plt, ax, d, values, vr, cmap, title, pcfg, carto, extent, unit='K')
         ax.tick_params(labelsize=7)
         kw = {}
     ok = np.isfinite(values)
-    sc = ax.scatter(d['lon'][ok], d['lat'][ok], c=values[ok], s=float(pcfg.get('marker_size', 0.3)),
+    sc = ax.scatter(d['lon'][ok], d['lat'][ok], c=values[ok], s=float(opt(pcfg, 'marker_size', 0.3)),
                     marker='s', linewidths=0, cmap=cmap, vmin=vr[0], vmax=vr[1], **kw)
     ax.set_title(f"{title}\n{map_stats(values)}", fontsize=8.5)
     cb = plt.colorbar(sc, ax=ax, orientation='horizontal', fraction=0.05, pad=0.04, extend='both')
@@ -849,7 +855,7 @@ def map_figure(plt, data, channels, columns, title, pcfg, carto):
     '''columns: {ch: [(label, func(d) -> values, colour group)]}; a colour group shares one
        range per channel: (group name, symmetric, yaml key, cmap[, unit])'''
     ncols = max(len(cols) for cols in columns.values())
-    pw, ph = pcfg.get('panel_size', [4.2, 3.6])
+    pw, ph = opt(pcfg, 'panel_size', [4.2, 3.6])
     kw = {'projection': carto[0].PlateCarree()} if carto else {}
     fig, axes = plt.subplots(len(channels), ncols, figsize=(pw*ncols, ph*len(channels) + 0.8),
                              squeeze=False, layout='constrained', subplot_kw=kw)
@@ -892,7 +898,7 @@ class Spatial():
         if unknown:
             raise ValueError(f"spatial.figures: unknown {sorted(unknown)} (BT, OmB, terms)")
         self.figs = {k: bool(figs.get(k, True)) for k in self.FIGS}
-        data = spec.get('data', 'fit')
+        data = opt(spec, 'data', 'fit')
         cfg = dict(ocfg)
         groups = dict(ocfg['groups'])
         if data not in (None, 'fit'):
@@ -907,7 +913,7 @@ class Spatial():
             incl = bool(data.get('hofx_includes_bias', ocfg['hofx_includes_bias']))
             groups['bias'] = groups['bias_file'] if incl else off.NO_BIAS
         self.cfg, self.incl = cfg, groups['bias'] != off.NO_BIAS
-        sel = spec.get('data_selection', 'fit')
+        sel = opt(spec, 'data_selection', 'fit')
         criteria = ocfg['criteria'] if sel in (None, 'fit') else off.build_criteria(sel or [])
         self.sel_txt = ('as the fit: ' if sel in (None, 'fit') else '') + \
             (", ".join(n for n, _ in criteria) or "all valid observations")
@@ -957,15 +963,15 @@ class Spatial():
     def run(self, odir, instrument):
         plt = _plt()
         pcfg = self.spec.get('plot') or {}
-        carto = load_cartopy(pcfg.get('cartopy', 'auto'))
-        fmt_out, dpi = self.spec.get('format', 'png'), int(self.spec.get('dpi', 150))
+        carto = load_cartopy(opt(pcfg, 'cartopy', 'auto'))
+        fmt_out, dpi = opt(self.spec, 'format', 'png'), int(opt(self.spec, 'dpi', 150))
         bias_grp = self.reader.groups['bias_file']
         raw_txt = f"hofx − {bias_grp}" if self.incl else "hofx"
-        BT = ('bt', False, 'bt_range', pcfg.get('cmap_bt', 'turbo'))
-        OMB = ('omb', True, 'omb_range', pcfg.get('cmap_diff', 'RdBu_r'))
-        TERM = ('term', True, 'term_range', pcfg.get('cmap_diff', 'RdBu_r'))
-        OMB3 = ('omb3', True, 'omb_range', pcfg.get('cmap_diff', 'RdBu_r'))
-        DABS = ('dabs', True, 'dabs_range', pcfg.get('cmap_dabs', 'RdBu_r'))
+        BT = ('bt', False, 'bt_range', opt(pcfg, 'cmap_bt', 'turbo'))
+        OMB = ('omb', True, 'omb_range', opt(pcfg, 'cmap_diff', 'RdBu_r'))
+        TERM = ('term', True, 'term_range', opt(pcfg, 'cmap_diff', 'RdBu_r'))
+        OMB3 = ('omb3', True, 'omb_range', opt(pcfg, 'cmap_diff', 'RdBu_r'))
+        DABS = ('dabs', True, 'dabs_range', opt(pcfg, 'cmap_dabs', 'RdBu_r'))
 
         def dabs(d):
             return np.abs(d['obs'] - d['bc']) - np.abs(d['obs'] - d['raw'])
@@ -1012,11 +1018,11 @@ class Spatial():
             for base, members in map_groups(names):
                 k0, name0, _ = members[0]
                 ks = [k for k, _, _ in members]
-                PRED = ('pred', False, ('pred_range', name0), pcfg.get('cmap_pred', 'viridis'), '')
+                PRED = ('pred', False, ('pred_range', name0), opt(pcfg, 'cmap_pred', 'viridis'), '')
                 if base.endswith('_tent'):
                     tlabel = f"Σ β·T  {base} ({len(members)} tents)"
                     ttitle = f"{len(members)} tents {base}: cloud effect p and correction Σ β_j T_j(p)"
-                    PRED = ('pred', False, ('pred_range', base), pcfg.get('cmap_pred', 'viridis'), '')
+                    PRED = ('pred', False, ('pred_range', base), opt(pcfg, 'cmap_pred', 'viridis'), '')
                     pred_fn = ((lambda d, b=base: d['proxy'][b]) if base in data[channels[0]]['proxy']
                                else (lambda d, k=k0: d['preds'][k][1]))
                     name0 = base[:-len('_tent')] + " (cloud effect of the tents)"
