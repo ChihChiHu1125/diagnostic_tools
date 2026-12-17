@@ -31,7 +31,7 @@ plots:
   omb_pdf: true
   boxplot: true
   omb_vs_x: true
-  spatial: false
+  spatial: true
 
 # Correction of a predictor group: powers (<name>, <name>_order_2, ...; <name> itself needed,
 # e.g. ModelCldImpact + _order_2 + _order_3) -> sum beta_k p^k vs p; tents -> sum beta_j T_j(p)
