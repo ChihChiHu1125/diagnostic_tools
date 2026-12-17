@@ -20,14 +20,25 @@ satbias: null
 # dashed curves in cloud_correction: null = satbias_input of the offline config (if it
 # exists); a path; or false = none
 beta0: null
-output_dir: null           # null = {output_dir} (satbias_output.dir of the offline config)
+output_dir: null           # null = {output_dir} (satbias_output.dir of the offline config,
+                           # the expname_tag folder); spatial maps in <output_dir>/spatial/<cycle>/
+
+# Which plots to draw (true / false); the settings are in the block of the same name below.
+# A plot left out here is drawn if its block is there.
+plots:
+  cloud_correction: true
+  density: true
+  omb_pdf: true
+  boxplot: true
+  omb_vs_x: true
+  spatial: false
 
 # Correction of a predictor group: powers (<name>, <name>_order_2, ...; <name> itself needed,
 # e.g. ModelCldImpact + _order_2 + _order_3) -> sum beta_k p^k vs p; tents -> sum beta_j T_j(p)
 # vs the cloud effect p, nodes (c_j, beta_j) marked. Points: binned mean of O-B minus the other
 # predictors' correction (what the group has to fit; unweighted); grey: histogram of p.
 cloud_correction:
-  file: cloud_correction_{group}_{instrument}.png   # null = off
+  file: cloud_correction_{group}_{instrument}.png
   bin_width: null          # p bin width; a number, {group: number}, or null = about 40 bins
                            # over the p range of the first file (0.5-99.9 %)
   min_count: 20            # binned O-B shown for bins with at least this many observations
@@ -36,7 +47,7 @@ cloud_correction:
 # amount, y = O-B; row 1 before BC with the conditional mean O-B and the mean correction
 # sum beta p per x bin, row 2 after BC with its conditional mean.
 density:
-  file: omb_density_{instrument}.png   # null = off
+  file: omb_density_{instrument}.png
   after_bc: true           # false: before BC row only
   x: null                  # cloud amount: {method, cloud, s26_bclr, clear_sky_group, fixed_bclr}
                            # as a ca predictor; null = obs_error.ca of the offline config (cloud:
@@ -49,7 +60,7 @@ density:
 # PDF of O-B before (blue) and after (red) BC, a panel per channel (as plot_omb_binned
 # normalized_omb / plot_omb_dist histograms). Stats (N, mean, SD, RMS) over all samples.
 omb_pdf:
-  file: omb_pdf_{instrument}.png       # null = off
+  file: omb_pdf_{instrument}.png
   normalized: false        # true: (O-B) / obs error of the fit (obs_error), with N(0, 1)
   bin_width: null          # null = 0.5 K (0.1 if normalized)
   range: null              # [lo, hi] or {channel: [lo, hi]}; null = [-40, 40] K ([-8, 8] if normalized)
@@ -61,7 +72,7 @@ omb_pdf:
 # fixed histograms of bin_width (values outside the hist ranges go to the end bins and are
 # counted); mean / SD / min / max exact.
 boxplot:
-  file: omb_boxplot_{instrument}.png   # null = off
+  file: omb_boxplot_{instrument}.png
   channels: null           # null = all channels with observations; or e.g. [8, 9, 10, 13]
   whis: 1.5                # whiskers at whis x IQR
   show_minmax: false       # true: dots at min / max beyond the whiskers (can stretch the axis)
@@ -81,7 +92,7 @@ boxplot:
 # bin_width (a number or {channel: number}; null = about 40 bins over the first file),
 # range [lo, hi] (values outside not used), omb_ylim ([lo, hi] or {channel: [lo, hi]}).
 omb_vs_x:
-  file: omb_vs_{name}_{instrument}.png   # null = off
+  file: omb_vs_{name}_{instrument}.png
   min_count: 20            # bins with at least this many observations
   show_sd: false           # true: +-1 SD band of O-B per bin
   variables:
@@ -89,3 +100,39 @@ omb_vs_x:
     - {var: MetaData/latitude, bin_width: 2.0}
     # - {predictor: lapseRate}
     # - {ca: {method: H16, cloud: model}, name: ModelCldImpact_H16, bin_width: 1.0}
+
+# Maps for selected cycles, in {output_dir}/spatial/<cycle>/ (replaces plot_bias_spatial.py):
+#   BT_<instrument>_<cycle>      model BT before BC | after BC | observed BT
+#   OmB_<instrument>_<cycle>     O-B before BC | after BC | |O-B after| - |O-B before|
+#   term-<group>_<instrument>_<cycle>   O-B before BC | predictor value | beta*p | total
+#                                (powers <name>_order_N and tents <base>_tent_j: one figure,
+#                                 sum of their beta*p; tents show their cloud effect)
+# beta from `satbias` above; predictors (and tlapmean) as in the offline config.
+spatial:
+  cycles: [2024091700]     # a list, or {start, end, interval_hours}
+  channels: null           # rows; null = the channels with selected observations
+  figures: {BT: true, OmB: true, terms: true}
+  # files: fit = the obsout of the offline config; or another experiment / layout, e.g. forecasts:
+  #   {experiment: ..., path_template: ..., root: ..., lead: ..., templates: ...,
+  #    hofx_includes_bias: false}   (keys left out: as the offline config)
+  data: fit
+  # samples: fit = data_selection of the offline config; or a list (same syntax; [] = all valid)
+  data_selection: fit
+  format: png
+  dpi: 150
+  plot:
+    cartopy: auto          # auto (use it if importable) | true | false
+    # lon_range: [100, 125]   # map extent; default: the data
+    # lat_range: [10, 30]
+    marker_size: 2
+    panel_size: [4.2, 3.6] # inches per panel
+    auto_pct: 99           # colour ranges left out: this percentile of the panels of the group
+    # bt_range: {8: [200, 250], 9: [200, 260], 10: [200, 270], 13: [190, 305]}   # [lo, hi]
+    # omb_range: {8: 10, 9: 10, 10: 10, 13: 20}   # half width, O-B before / after
+    # dabs_range: 2.0      # half width, |O-B after| - |O-B before|
+    # term_range: 2.0      # half width, beta*p and total correction
+    # pred_range: {lapseRate: [-5, 5]}   # predictor values, per predictor (tents: <base>_tent)
+    cmap_bt: turbo
+    cmap_diff: RdBu_r
+    # cmap_dabs: RdBu_r    # blue = |O-B| smaller after BC
+    # cmap_pred: viridis

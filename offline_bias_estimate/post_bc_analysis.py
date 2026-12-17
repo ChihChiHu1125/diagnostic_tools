@@ -11,7 +11,9 @@ another one, `satbias`). With beta known, every plot needs a single reading of t
   B before BC = hofx - ObsBias (or hofx, hofx_includes_bias: false),  d = O - B
   after BC    : B + sum beta_k p_k,  O-B after BC = d - sum beta_k p_k
 
-Plots (each block in the YAML; file: null = off), written to output_dir:
+Plots: switched on / off in the `plots` block of the YAML (a plot left out there is drawn if
+its block is there); settings in the block of the same name. Written to output_dir (default
+satbias_output.dir of the offline config, i.e. the expname_tag folder):
   cloud_correction  correction of a predictor group with powers (<name>, <name>_order_2, ...)
                     or of tents: sum beta_k p^k (sum beta_j T_j(p)) vs p, the binned mean of O-B
                     minus the other predictors' correction (what the group fits), histogram of p
@@ -20,6 +22,12 @@ Plots (each block in the YAML; file: null = off), written to output_dir:
   boxplot           O, B before / after BC, O-B before / after BC (Okamoto 2017, Fig. 11)
   omb_vs_x          binned mean O-B before / after BC vs any variable (obsout variable,
                     predictor or cloud amount): what is left for another predictor
+  spatial           maps for selected cycles in output_dir/spatial/<cycle>/: model BT before /
+                    after BC and observed BT; O-B before / after BC and |O-B after| - |O-B
+                    before|; per predictor (group) O-B before, value, beta*p and total. The
+                    files and samples of the fit by default, or another experiment
+                    (e.g. forecasts, spatial.data) and another data_selection
+                    (replaces plot_bias_spatial.py)
 '''
 import os
 import sys
@@ -735,6 +743,324 @@ class OmbVsX():
 
 
 # =========================================================
+# spatial: maps of BT, O-B and the correction terms for selected cycles
+# =========================================================
+def load_cartopy(want):
+    '''(ccrs, cfeature) or None; want: auto | true | false'''
+    want = str(want).lower()
+    if want in ('false', 'no', '0'):
+        return None
+    try:
+        import cartopy.crs as ccrs
+        import cartopy.feature as cfeature
+        return ccrs, cfeature
+    except ImportError as e:
+        if want in ('true', 'yes', '1'):
+            raise ImportError(f"spatial.plot.cartopy: true but cartopy cannot be imported ({e})")
+        print("Note: cartopy not available, maps without coastlines")
+        return None
+
+
+def map_auto_range(arrays, pct, symmetric):
+    a = np.concatenate([np.asarray(x)[np.isfinite(x)] for x in arrays] or [np.zeros(0)])
+    if a.size == 0:
+        return (-1.0, 1.0) if symmetric else (0.0, 1.0)
+    if symmetric:
+        v = float(np.percentile(np.abs(a), pct)) or float(np.abs(a).max()) or 1.0
+        return -v, v
+    lo, hi = np.percentile(a, [100 - pct, pct])
+    return (float(lo), float(hi)) if hi > lo else (float(lo) - 1, float(hi) + 1)
+
+
+def map_color_range(pcfg, key, ch, arrays, symmetric):
+    '''key: yaml key under plot, or ("pred_range", predictor name) for a predictor value'''
+    if isinstance(key, tuple):
+        spec = (pcfg.get(key[0]) or {}).get(key[1]) if isinstance(pcfg.get(key[0]), dict) else None
+        v = per_ch(spec, ch)
+    else:
+        v = per_ch(pcfg.get(key), ch)
+    if v is None:
+        return map_auto_range(arrays, float(pcfg.get('auto_pct', 99)), symmetric)
+    if symmetric and np.isscalar(v):
+        return -float(v), float(v)
+    return float(v[0]), float(v[1])
+
+
+def map_groups(names):
+    '''[(base, [(index, name, order)])] in order of first appearance: <name>_order_<N> powers and
+       <base>_tent_<j> tents form one group each, sorted by order'''
+    import re
+    groups = {}
+    for k, n in enumerate(names):
+        mt = re.fullmatch(r"(.+_tent)_(\d+)", n)
+        m = re.fullmatch(r"(.+)_order_(\d+)", n)
+        base, order = ((mt.group(1), int(mt.group(2))) if mt else
+                       (m.group(1), int(m.group(2))) if m else (n, 1))
+        groups.setdefault(base, []).append((k, n, order))
+    return [(b, sorted(v, key=lambda t: t[2])) for b, v in groups.items()]
+
+
+def map_stats(x):
+    x = x[np.isfinite(x)]
+    if x.size == 0:
+        return "N=0"
+    return f"N={x.size:,}  mean={x.mean():.2f}  std={x.std():.2f}"
+
+
+def map_extent(pcfg, chans_data):
+    lonr, latr = pcfg.get('lon_range'), pcfg.get('lat_range')
+    if lonr and latr:
+        return [float(lonr[0]), float(lonr[1]), float(latr[0]), float(latr[1])]
+    lon = np.concatenate([d['lon'] for d in chans_data.values()] or [np.zeros(1)])
+    lat = np.concatenate([d['lat'] for d in chans_data.values()] or [np.zeros(1)])
+    e = [lon.min(), lon.max(), lat.min(), lat.max()] if lon.size else [0, 1, 0, 1]
+    lonr = lonr or [e[0] - 0.5, e[1] + 0.5]
+    latr = latr or [e[2] - 0.5, e[3] + 0.5]
+    return [float(lonr[0]), float(lonr[1]), float(latr[0]), float(latr[1])]
+
+
+def map_draw(plt, ax, d, values, vr, cmap, title, pcfg, carto, extent, unit='K'):
+    if carto:
+        ccrs, cfeature = carto
+        ax.set_extent(extent, crs=ccrs.PlateCarree())
+        ax.add_feature(cfeature.COASTLINE, linewidth=0.5)
+        ax.add_feature(cfeature.BORDERS, linewidth=0.3)
+        gl = ax.gridlines(crs=ccrs.PlateCarree(), draw_labels=True, linewidth=0.3,
+                          linestyle='--', alpha=0.5)
+        gl.top_labels = gl.right_labels = False
+        gl.xlabel_style = gl.ylabel_style = {'size': 7}
+        kw = {'transform': ccrs.PlateCarree()}
+    else:
+        ax.set_xlim(extent[0], extent[1])
+        ax.set_ylim(extent[2], extent[3])
+        ax.set_aspect('equal')
+        ax.tick_params(labelsize=7)
+        kw = {}
+    ok = np.isfinite(values)
+    sc = ax.scatter(d['lon'][ok], d['lat'][ok], c=values[ok], s=float(pcfg.get('marker_size', 0.3)),
+                    marker='s', linewidths=0, cmap=cmap, vmin=vr[0], vmax=vr[1], **kw)
+    ax.set_title(f"{title}\n{map_stats(values)}", fontsize=8.5)
+    cb = plt.colorbar(sc, ax=ax, orientation='horizontal', fraction=0.05, pad=0.04, extend='both')
+    cb.ax.tick_params(labelsize=7)
+    cb.set_label(unit, fontsize=7)
+
+
+def map_figure(plt, data, channels, columns, title, pcfg, carto):
+    '''columns: {ch: [(label, func(d) -> values, colour group)]}; a colour group shares one
+       range per channel: (group name, symmetric, yaml key, cmap[, unit])'''
+    ncols = max(len(cols) for cols in columns.values())
+    pw, ph = pcfg.get('panel_size', [4.2, 3.6])
+    kw = {'projection': carto[0].PlateCarree()} if carto else {}
+    fig, axes = plt.subplots(len(channels), ncols, figsize=(pw*ncols, ph*len(channels) + 0.8),
+                             squeeze=False, layout='constrained', subplot_kw=kw)
+    extent = map_extent(pcfg, data)
+    for ir, ch in enumerate(channels):
+        d, cols = data[ch], columns[ch]
+        ranges = {}
+        for label, fn, grp in cols:
+            ranges.setdefault(grp, []).append(fn(d))
+        for grp, arrs in list(ranges.items()):
+            ranges[grp] = map_color_range(pcfg, grp[2], ch, arrs, grp[1])
+        for ic in range(ncols):
+            ax = axes[ir][ic]
+            if ic >= len(cols):
+                ax.set_visible(False)
+                continue
+            label, fn, grp = cols[ic]
+            map_draw(plt, ax, d, fn(d), ranges[grp], grp[3], f"Band{ch}  {label}", pcfg, carto,
+                     extent, unit=grp[4] if len(grp) > 4 else 'K')
+    fig.suptitle(title, fontsize=11)
+    return fig
+
+
+class Spatial():
+    '''maps of selected cycles, one folder per cycle: <output_dir>/spatial/<cycle>/
+         BT    model BT before BC | after BC | observed BT
+         OmB   O-B before BC | after BC | |O-B after| - |O-B before|
+         term-<group>  O-B before BC | predictor value | beta*p (sum over powers / tents) | total
+       The files are those of the fit (data: fit) or another experiment (data: {...}); the
+       samples are those of the fit (data_selection: fit) or another selection'''
+    FIGS = ('BT', 'OmB', 'terms')
+
+    def __init__(self, spec, ocfg, reader, beta, fmt, satbias):
+        self.spec, self.ocfg, self.fmt, self.satbias = spec, ocfg, fmt, satbias
+        if spec.get('cycles') is None:
+            raise KeyError("spatial.cycles is required (a list, or {start, end, interval_hours})")
+        self.cycles = off.build_cycles(spec['cycles'])
+        figs = spec.get('figures') or {}
+        unknown = set(figs) - set(self.FIGS)
+        if unknown:
+            raise ValueError(f"spatial.figures: unknown {sorted(unknown)} (BT, OmB, terms)")
+        self.figs = {k: bool(figs.get(k, True)) for k in self.FIGS}
+        data = spec.get('data', 'fit')
+        cfg = dict(ocfg)
+        groups = dict(ocfg['groups'])
+        if data not in (None, 'fit'):
+            unknown = set(data) - {'root', 'path_template', 'experiment', 'lead', 'templates',
+                                   'hofx_includes_bias'}
+            if unknown:
+                raise ValueError(f"spatial.data: unknown keys {sorted(unknown)} (root, path_template, "
+                                 "experiment, lead, templates, hofx_includes_bias)")
+            cfg.update({k: v for k, v in data.items() if k != 'hofx_includes_bias'})
+            if isinstance(cfg['experiment'], dict):
+                cfg['experiment'] = cfg['experiment']['name']
+            incl = bool(data.get('hofx_includes_bias', ocfg['hofx_includes_bias']))
+            groups['bias'] = groups['bias_file'] if incl else off.NO_BIAS
+        self.cfg, self.incl = cfg, groups['bias'] != off.NO_BIAS
+        sel = spec.get('data_selection', 'fit')
+        criteria = ocfg['criteria'] if sel in (None, 'fit') else off.build_criteria(sel or [])
+        self.sel_txt = ('as the fit: ' if sel in (None, 'fit') else '') + \
+            (", ".join(n for n, _ in criteria) or "all valid observations")
+        if groups == reader.groups and criteria is ocfg['criteria']:
+            self.reader = reader
+        else:
+            self.reader = off.ObsoutReader(reader_file(cfg, fmt, self.cycles), groups,
+                                           ocfg['predictors'], criteria, ocfg['obs_error_model'])
+            self.reader.lapse_shift = reader.lapse_shift
+        self.beta = beta
+        self.channels = spec.get('channels')
+        print(f"spatial: cycles {self.cycles}, experiment {cfg['experiment']}, samples {self.sel_txt}, "
+              f"figures {[k for k, v in self.figs.items() if v]}")
+
+    def read(self, path):
+        '''{ch: dict(lat, lon, obs, raw, bc, total, terms, preds)} of the samples of one file'''
+        r, g = self.reader, self.reader.groups
+        with h5py.File(path, 'r') as f:
+            values, err, mask = r._select(path, f)
+            lat = np.asarray(f['MetaData/latitude'][:], np.float64)
+            lon = np.asarray(f['MetaData/longitude'][:], np.float64)
+            ctx = off.FileContext(f, r.groups, r.channels)
+            proxy = {}                               # cloud effect of each tent group
+            for base, _ in map_groups(r.predictorNames):
+                q = self.tent_proxy_name(base) if base.endswith('_tent') else None
+                if q is not None:
+                    proxy[base] = as2d(off.tent_proxy(ctx, q), err.shape)
+        chans = ([int(c) for c in self.channels] if self.channels is not None else
+                 [ch for i, ch in enumerate(r.channels) if mask[:, i].any()])
+        out = {}
+        for ch in chans:
+            if ch not in r.channels:
+                raise KeyError(f"spatial.channels: {ch} not in {path} (has {r.channels})")
+            i = r.channels.index(ch)
+            m = mask[:, i]
+            P = r._predictors(values, m, i)
+            terms = self.beta[i][:, None]*P
+            o = values[g['obs']][m, i]
+            raw = values[g['hofx']][m, i] - values[g['bias']][m, i]
+            total = terms.sum(axis=0)
+            out[ch] = dict(lat=lat[m], lon=lon[m], obs=o, raw=raw, total=total, bc=raw + total,
+                           terms=[(n, terms[k]) for k, n in enumerate(r.predictorNames)],
+                           preds=[(n, P[k]) for k, n in enumerate(r.predictorNames)],
+                           proxy={b: np.asarray(v)[m, i] for b, v in proxy.items()})
+        return out
+
+    def run(self, odir, instrument):
+        plt = _plt()
+        pcfg = self.spec.get('plot') or {}
+        carto = load_cartopy(pcfg.get('cartopy', 'auto'))
+        fmt_out, dpi = self.spec.get('format', 'png'), int(self.spec.get('dpi', 150))
+        bias_grp = self.reader.groups['bias_file']
+        raw_txt = f"hofx − {bias_grp}" if self.incl else "hofx"
+        BT = ('bt', False, 'bt_range', pcfg.get('cmap_bt', 'turbo'))
+        OMB = ('omb', True, 'omb_range', pcfg.get('cmap_diff', 'RdBu_r'))
+        TERM = ('term', True, 'term_range', pcfg.get('cmap_diff', 'RdBu_r'))
+        OMB3 = ('omb3', True, 'omb_range', pcfg.get('cmap_diff', 'RdBu_r'))
+        DABS = ('dabs', True, 'dabs_range', pcfg.get('cmap_dabs', 'RdBu_r'))
+
+        def dabs(d):
+            return np.abs(d['obs'] - d['bc']) - np.abs(d['obs'] - d['raw'])
+
+        def dabs_label(d):
+            x = dabs(d)
+            x = x[np.isfinite(x)]
+            if x.size == 0:
+                return "|O−B after| − |O−B before|"
+            return (f"|O−B after|−|O−B before| ({np.mean(x < 0):.0%} smaller, "
+                    f"{np.mean(x > 0):.0%} larger)")
+        for cycle in self.cycles:
+            path = off.obsout_path(self.cfg, self.fmt, cycle)
+            if not os.path.isfile(path):
+                print(f"Warning: spatial: no obsout file for {cycle}: {path}")
+                continue
+            data = self.read(path)
+            channels = list(data)
+            if not channels:
+                print(f"Warning: spatial: no selected observations in {path}")
+                continue
+            cdir = os.path.join(odir, 'spatial', str(cycle))
+            os.makedirs(cdir, exist_ok=True)
+            print(f"spatial {cycle}: {path}")
+            head = (f"{instrument}  {self.cfg['experiment']}  {cycle}  (lead {self.cfg.get('lead', 0)}h; "
+                    f"samples: {self.sel_txt})\nbias: offline {os.path.basename(self.satbias)};  "
+                    f"before BC: {raw_txt}")
+            figs = {}
+            if self.figs['BT']:
+                figs['BT'] = map_figure(plt, data, channels, {ch: [
+                    ("model BT before BC", lambda d: d['raw'], BT),
+                    ("model BT after BC", lambda d: d['bc'], BT),
+                    ("observed BT", lambda d: d['obs'], BT)] for ch in channels},
+                    f"{head}\nmodel and observed BT", pcfg, carto)
+            if self.figs['OmB']:
+                figs['OmB'] = map_figure(plt, data, channels, {ch: [
+                    ("O−B before BC", lambda d: d['obs'] - d['raw'], OMB),
+                    ("O−B after BC", lambda d: d['obs'] - d['bc'], OMB),
+                    (dabs_label(data[ch]), dabs, DABS)] for ch in channels},
+                    f"{head}\nO−B before and after bias correction;  |O−B after| − |O−B before| "
+                    "< 0 (blue): |O−B| smaller after BC", pcfg, carto)
+            note = "β·p is added to the model BT; O−B after = O−B before − total"
+            names = self.reader.predictorNames if self.figs['terms'] else []
+            for base, members in map_groups(names):
+                k0, name0, _ = members[0]
+                ks = [k for k, _, _ in members]
+                PRED = ('pred', False, ('pred_range', name0), pcfg.get('cmap_pred', 'viridis'), '')
+                if base.endswith('_tent'):
+                    tlabel = f"Σ β·T  {base} ({len(members)} tents)"
+                    ttitle = f"{len(members)} tents {base}: cloud effect p and correction Σ β_j T_j(p)"
+                    PRED = ('pred', False, ('pred_range', base), pcfg.get('cmap_pred', 'viridis'), '')
+                    pred_fn = ((lambda d, b=base: d['proxy'][b]) if base in data[channels[0]]['proxy']
+                               else (lambda d, k=k0: d['preds'][k][1]))
+                    name0 = base[:-len('_tent')] + " (cloud effect of the tents)"
+                elif len(members) == 1:
+                    tlabel, ttitle = f"β·p  {name0}", f"predictor {name0}: value p and correction β·p"
+                    pred_fn = lambda d, k=k0: d['preds'][k][1]   # noqa: E731
+                else:
+                    orders = " + ".join(f"β{o}·p{'' if o == 1 else '^' + str(o)}" for _, _, o in members)
+                    tlabel = f"Σ β·p  {base} ({len(members)} orders)"
+                    ttitle = (f"predictor {base}, orders {[o for _, _, o in members]}: value {name0} "
+                              f"and correction {orders}")
+                    pred_fn = lambda d, k=k0: d['preds'][k][1]   # noqa: E731
+                figs[f"term-{base}"] = map_figure(plt, data, channels, {ch: [
+                    ("O−B before BC", lambda d: d['obs'] - d['raw'], OMB3),
+                    (f"predictor {name0}", pred_fn, PRED),
+                    (tlabel, lambda d, ks=ks: sum(d['terms'][k][1] for k in ks), TERM),
+                    ("total correction", lambda d: d['total'], TERM)] for ch in channels},
+                    f"{head}\n{ttitle} ({note})", pcfg, carto)
+            for kind, fig in figs.items():
+                out = os.path.join(cdir, f"{kind}_{instrument}_{cycle}.{fmt_out}")
+                fig.savefig(out, dpi=dpi)
+                plt.close(fig)
+                print(f"  saved {out}")
+
+    def tent_proxy_name(self, base):
+        '''CA settings of tent group base (its cloud effect, for the value panel), or None'''
+        r = self.reader
+        for n in r.predictorNames:
+            if n.startswith(base + '_'):
+                k, params = r.computed.get(r.predictorVars[n], (None, None))
+                return off.tent_cloud_params(params) if k == 'tent' else None
+        return None
+
+
+def reader_file(cfg, fmt, cycles):
+    '''the first existing obsout file of the cycles (for the predictor / channel setup)'''
+    for c in cycles:
+        p = off.obsout_path(cfg, fmt, c)
+        if os.path.isfile(p):
+            return p
+    raise FileNotFoundError(f"spatial: no obsout file for any of the cycles {cycles}")
+
+
+# =========================================================
 # driver
 # =========================================================
 def read_tlapmean(fname, channels):
@@ -770,6 +1096,23 @@ def load_config(fname):
         oc = os.path.join(os.path.dirname(os.path.abspath(fname)), oc)
     print("offline config:", oc)
     return cfg, off.load_config(oc)
+
+
+PLOT_KEYS = ('cloud_correction', 'density', 'omb_pdf', 'boxplot', 'omb_vs_x', 'spatial')
+
+
+def enabled(cfg, key):
+    '''settings of plot `key` if it is drawn, else None: plots.<key> (true / false) switches it;
+       left out of `plots`, a plot is drawn if its block is there'''
+    sw = cfg.get('plots') or {}
+    unknown = set(sw) - set(PLOT_KEYS)
+    if unknown:
+        raise ValueError(f"plots: unknown {sorted(unknown)} (known: {', '.join(PLOT_KEYS)})")
+    spec = cfg.get(key)
+    on = sw.get(key, spec is not None)
+    if not on:
+        return None
+    return dict(spec or {})
 
 
 def run_instrument(cfg, ocfg, instrument):
@@ -815,7 +1158,7 @@ def run_instrument(cfg, ocfg, instrument):
     if b0:
         print("beta0 (dashed curves):", b0)
 
-    plots = []                                       # (module, file name)
+    plots = []                                       # (module, file name, key)
     blocks = (('cloud_correction', lambda s: CloudCorrection(s, reader, beta, beta0),
                'cloud_correction_{group}_{instrument}.png'),
               ('density', lambda s: Density(s, reader), 'omb_density_{instrument}.png'),
@@ -823,15 +1166,26 @@ def run_instrument(cfg, ocfg, instrument):
               ('boxplot', lambda s: Boxplot(s, reader), 'omb_boxplot_{instrument}.png'),
               ('omb_vs_x', lambda s: OmbVsX(s, reader), 'omb_vs_{name}_{instrument}.png'))
     for key, make, default in blocks:
-        spec = cfg.get(key)
+        spec = enabled(cfg, key)
         if spec is None or off._none_if_null(spec.get('file', default)) is None:
             continue
         name = spec.get('file', default).format(**dict(fmt, group='{group}', name='{name}'))
         plots.append((make(spec), os.path.join(odir, name), key))
-    if not plots:
+    sspec = enabled(cfg, 'spatial')
+    spatial = Spatial(sspec, ocfg, reader, beta, fmt, satbias) if sspec is not None else None
+    if not plots and spatial is None:
         print("Note: no plot enabled")
         return
+    stats = None
+    if plots:
+        stats = one_pass(plots, reader, beta, fnames, instrument)
+    if spatial is not None:
+        spatial.run(odir, instrument)
+    return plots, stats
 
+
+def one_pass(plots, reader, beta, fnames, instrument):
+    '''one reading of the fit files feeding every plot, then the plots'''
     g = reader.groups
     nch = len(reader.channels)
     stats = np.zeros((nch, 5))                       # n, sum d, sum d^2, sum r, sum r^2
@@ -869,7 +1223,7 @@ def run_instrument(cfg, ocfg, instrument):
             m.plot(name, instrument)
         else:
             m.plot(name, instrument, len(fnames))
-    return plots, stats
+    return stats
 
 
 if __name__ == "__main__":
