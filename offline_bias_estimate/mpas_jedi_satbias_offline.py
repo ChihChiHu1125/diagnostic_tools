@@ -44,6 +44,9 @@ Predictors, two kinds (mixed freely in the `predictors` list):
         cloud defaults to model; max per channel ({channel: value} or one value).
     sec_zenith  1 / cos(satellite zenith angle), var (default MetaData/sensorZenithAngle,
         degrees), to `power`; default name reciprocalCosineZenithAngle[_order_<power>]
+    zenith  (satellite zenith angle - offset)^power [deg], offset default 45; default name
+        sensorZenithAngle_minus<offset>[_order_<power>] (offset 0: sensorZenithAngle, as UFO
+        obsMetadataPredictor)
   Adding a computed predictor: write f(ctx, **params) -> (nlocs, nchans) array, decorate it
   with @register_predictor("my_kind", default_name), use {compute: my_kind, ...} in the YAML.
   Observations with a non-finite predictor value are not used (for that channel).
@@ -429,6 +432,23 @@ def predictor_sec_zenith(ctx, var='MetaData/sensorZenithAngle', power=1):
     with np.errstate(invalid='ignore', divide='ignore'):
         return np.where(ok, 1.0/np.cos(np.radians(z)), np.nan) ** int(power)
 
+ZENITH_OFFSET = 45.0                                # deg, default shift of the zenith predictor
+
+def _zenith_name(p):
+    off = float(p.get('offset', ZENITH_OFFSET))
+    power = int(p.get('power', 1))
+    return ("sensorZenithAngle" + (f"_minus{off:g}" if off else "") +
+            (f"_order_{power}" if power != 1 else ""))
+
+@register_predictor('zenith', _zenith_name)
+def predictor_zenith(ctx, var='MetaData/sensorZenithAngle', offset=ZENITH_OFFSET, power=1):
+    '''(satellite zenith angle - offset)^power [deg] (var in degrees); fill values or
+       |angle| >= 90 deg: NaN (not used). offset 0, power 1 = UFO obsMetadataPredictor
+       (variable: sensorZenithAngle)'''
+    z = np.asarray(ctx.read2d(var), np.float64)
+    ok = np.isfinite(z) & (np.abs(z) < 90.0)
+    return np.where(ok, z - float(offset), np.nan) ** int(power)
+
 TENT_KEYS = ('n', 'max')
 
 def tent_settings(p, where):
@@ -496,6 +516,11 @@ def computed_text(kind, params):
         else:
             txt = ca_text(*st[:3])
         return txt + (f" ^ {p}" if p != 1 else "") + " [computed]"
+    if kind == 'zenith':
+        p = int(params.get('power', 1))
+        o = float(params.get('offset', ZENITH_OFFSET))
+        return (f"({params.get('var', 'MetaData/sensorZenithAngle')} − {o:g})" +
+                (f" ^ {p}" if p != 1 else "") + " [deg, computed]")
     if kind == 'sec_zenith':
         p = int(params.get('power', 1))
         return (f"1 / cos({params.get('var', 'MetaData/sensorZenithAngle')})" +

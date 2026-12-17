@@ -103,6 +103,19 @@ hofx_includes_bias: true
 #                 default name: reciprocalCosineZenithAngle[_order_<power>]
 #   - {compute: sec_zenith}                       -> reciprocalCosineZenithAngle
 #   - {compute: sec_zenith, power: 2}             -> reciprocalCosineZenithAngle_order_2
+#   compute: zenith   (satellite zenith angle - offset)^power [deg]:
+#                   var: MetaData/sensorZenithAngle   (default; degrees; |angle| >= 90 or fill:
+#                                                      not used)
+#                   offset: 45.0                  shift [deg] (0 at offset: the constant is the
+#                                                  bias at that angle)
+#                   power: 1
+#                 default name: sensorZenithAngle_minus<offset>[_order_<power>]
+#                 offset 0, power 1 = UFO obsMetadataPredictor (variable: sensorZenithAngle),
+#                 name sensorZenithAngle. With an offset, for UFO (offset 0, power 1):
+#                 constant_UFO = constant - offset * beta_zenith (beta_zenith unchanged)
+#   - {compute: zenith}                           -> sensorZenithAngle_minus45
+#   - {compute: zenith, offset: 0}                -> sensorZenithAngle
+#   - {compute: zenith, power: 2}                 -> sensorZenithAngle_minus45_order_2
 #   Observations with no valid value (e.g. missing ClearSkyHofX) are not used.
 #   NOTE: UFO does not know computed predictors: their coefficients are for offline use
 #   (e.g. a bias source in plot_omb_binned), not for a JEDI satbias input as they are.
