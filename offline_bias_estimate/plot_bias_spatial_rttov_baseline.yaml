@@ -41,13 +41,13 @@ bias:
   hofx_includes_bias: false
   source: offline            # file | offline
   offline:
-    satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_thickness_symtent_cloud_consistent/satbias_ahi-cld_himawari9.h5
+    satbias: /home/project/17001770/weather_department/dae/hucc/diag_tools/offline_bias_estimate/rttov_baseline_caH16_constant_symtent_cloud_consistent_20k/satbias_ahi-cld_himawari9.h5
     # same syntax (and coefficient names) as `predictors` in the offline yaml; left out
     # -> every coefficient of the satbias file from the obsout group <name>Predictor
     predictors:
       - constantPredictor
-      - thickness_200_50hPaPredictor
-      - thickness_850_300hPaPredictor
+   #   - thickness_200_50hPaPredictor
+   #   - thickness_850_300hPaPredictor
    #   - {compute: ca, method: H16, cloud: model}
    #   - {compute: ca, method: H16, cloud: model, power: 2}
    #   - {compute: ca, method: H16, cloud: model, power: 3}
@@ -57,7 +57,7 @@ bias:
     # only if the offline run had tlapmean.update: true (its input and output files)
     tlapmean: {input: null, output: null}
 
-    tag: constant_thickness_symtent_cloud_consistent   # file names get BC-<tag>
+    tag: constant_symtent_cloud_consistent_20k   # file names get BC-<tag>
 
 
   # file_terms:              # only for source: file

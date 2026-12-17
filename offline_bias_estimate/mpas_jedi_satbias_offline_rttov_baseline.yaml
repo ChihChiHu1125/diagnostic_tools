@@ -4,7 +4,7 @@
 # Templates in satbias_output / tlapmean paths: {expname_tag} {instrument} {type},
 # and {output_dir} (= satbias_output.dir, after formatting)
 
-expname_tag: rttov_baseline_caH16_constant_symtent_cloud_consistent
+expname_tag: rttov_baseline_caH16_constant_symtent_cloud_consistent_20k
 
 instruments: [ahi-cld_himawari9]
 
@@ -220,7 +220,7 @@ data_selection:
     #clear_sky_group: clearBkgBrightnessTemperaturePredictor
     method: H16
     fixed_bclr: {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}
-    threshold: {8: 5.0, 9: 5.0, 10: 5.0, 13: 5.0}
+    threshold: {8: 20.0, 9: 20.0, 10: 20.0, 13: 20.0}
     require_clear_warmest: false
  #- name: only_clear_clear
  #   method: H16
