@@ -117,47 +117,9 @@ predictors:
 # thickness should be close to mean 0 / std 1 if its mean / std settings are right.
 monitor_predictors: null
 
-# Correction curve of predictors with powers (<name>, <name>_order_2, ...; <name> itself
-# needed), e.g. ModelCldImpact + _order_2 + _order_3: per channel sum beta_k p^k vs p with the
-# (tents: sum beta_j T_j(p) vs the cloud effect p, nodes (c_j, beta_j) marked)
-# new coefficients (dashed: satbias_input), the binned mean of O-B minus the other predictors'
-# correction (what this group fits; unweighted) and the histogram of p (grey, log).
-correction_curve:
-  file: correction_curve_{group}_{instrument}.png   # in satbias_output.dir; null = off
-  bin_width: null          # p bin width; a number, {group: number}, or null = about 40 bins
-                           # over the p range of the first file (0.5-99.9 %)
-  min_count: 20            # binned O-B shown for bins with at least this many observations
-
-# Density plot (as plot_omb_binned plot.density, Okamoto 2017) of the observations used in the
-# fit (after data_selection, valid error and no fill values; unweighted counts): x = cloud
-# amount, y = O-B; row 1 before BC with the conditional mean O-B and the mean fitted correction
-# per x bin, row 2 after BC (after_bc: true reads the obsout files a second time).
-density:
-  file: omb_density_{instrument}.png   # in satbias_output.dir; null = off
-  after_bc: true           # O-B after BC row (doubles the reading time); false = before only
-  x: null                  # cloud amount: {method, cloud, s26_bclr, clear_sky_group, fixed_bclr}
-                           # as a ca predictor; null = obs_error.ca (cloud: both), or O14 if
-                           # obs_error.source is file; e.g. {method: H16, cloud: model}
-  bin_width: 1.0           # K, both axes
-  x_range: [0, 60]   # [lo, hi] or {channel: [lo, hi]}; channels not listed: no panel
-  omb_range: x             # x -> [-hi, hi] of x_range; or [lo, hi] / {channel: [lo, hi]}
-  min_count: 20            # conditional means in x bins with at least this many obs
-
-# Boxplot (as plot_omb_dist plot.boxplot, Okamoto 2017 Fig. 11) of the observations used in the
-# fit, one column per channel: row 1 O, B before BC, B after BC; row 2 O-B before / after BC
-# (B = hofx - bias, after BC = B + sum beta p with the new beta). Needs a second reading of the
-# files (shared with density after_bc). Quartiles / whiskers from fixed histograms of bin_width
-# (values outside the hist ranges go to the end bins and are counted); mean / SD / min / max exact.
-boxplot:
-  file: omb_boxplot_{instrument}.png   # in satbias_output.dir; null = off
-  channels: null           # null = all channels with observations; or e.g. [8, 9, 10, 13]
-  whis: 1.5                # whiskers at whis x IQR
-  show_minmax: false       # true: dots at min / max beyond the whiskers (can stretch the axis)
-  bin_width: 0.05          # K, histogram bins for the quartiles
-  bt_hist_range: [100, 350]
-  omb_hist_range: [-150, 150]
-  # bt_ylim: [180, 310]    # [lo, hi] or {channel: [lo, hi]}
-  # omb_ylim: [-30, 30]
+# Plots of O-B before / after BC on the observations of this fit (cloud correction curves,
+# density, PDF, boxplot, O-B vs any variable): post_bc_analysis.py with a yaml whose
+# offline_config names this file.
 
 # Observation error for R = diag(err^2)
 #   source: file -> obsout error group (groups.err, e.g. EffectiveError)
