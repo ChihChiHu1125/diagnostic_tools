@@ -118,6 +118,8 @@ omb_vs_x:
     - {var: MetaData/sensorZenithAngle, bin_width: 2.0}
     - {compute: sec_zenith}
     - {var: MetaData/latitude, bin_width: 2.0}
+    - {var: thickness_200_50hPaPredictor, name: thickness_200_50hPa}     # obsout predictor group (values as
+    - {var: thickness_850_300hPaPredictor, name: thickness_850_300hPa}   # in the file, normalized)
     # - {predictor: lapseRate}
     - {ca: {method: H16, cloud: model}, name: ModelCldImpact_H16, bin_width: 1.0}
 
