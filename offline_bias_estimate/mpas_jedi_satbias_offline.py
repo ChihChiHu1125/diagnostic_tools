@@ -225,6 +225,15 @@ def build_criteria(items):
     return criteria
 
 
+def criteria_mask(ctx, criteria):
+    '''(nlocs, nchans) or (nlocs, 1) mask: all criteria [(name, params)] hold'''
+    mask = np.ones((1, 1), dtype=bool)
+    for name, params in criteria:
+        sel = np.asarray(CRITERIA[name](ctx, **params), dtype=bool)
+        mask = mask & (sel[:, None] if sel.ndim == 1 else sel)
+    return mask
+
+
 # =========================================================
 # observation error model (R)
 # =========================================================
@@ -659,8 +668,9 @@ class ObsoutReader():
             writer.writerows(self.monitor_rows)
         print("Saved predictor statistics to", outname)
 
-    def _select(self, fname, f):
-        '''(values {key: (nlocs, nchans)}, err, mask) of one open obsout file'''
+    def _select(self, fname, f, criteria=None):
+        '''(values {key: (nlocs, nchans)}, err, mask) of one open obsout file; criteria: the
+           data_selection (None = self.criteria; [] = only valid values)'''
         channels = [int(ch) for ch in f['Channel'][:]]
         if channels != self.channels:
             raise ValueError(f"Channels in {fname} differ from the first obsout file")
@@ -668,11 +678,7 @@ class ObsoutReader():
         # Rinv = 1/err**2 needs a positive, finite error (also drops fill values)
         err  = self.obs_error.compute(ctx)
         mask = np.isfinite(err) & (err > 0)
-        for name, params in self.criteria:
-            sel = np.asarray(CRITERIA[name](ctx, **params), dtype=bool)
-            if sel.ndim == 1:
-                sel = sel[:, None]
-            mask &= sel
+        mask &= criteria_mask(ctx, self.criteria if criteria is None else criteria)
         values = {key: ctx.read2d(key).astype(np.float64) for key in self.file_keys}
         bf = self.groups.get('bias_file')
         if bf and bf in f:

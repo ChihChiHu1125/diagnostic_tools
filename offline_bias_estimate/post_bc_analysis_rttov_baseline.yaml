@@ -5,7 +5,8 @@
 # config: obsout files (root / path_template / experiment / cycles), groups,
 # hofx_includes_bias, predictors, data_selection, obs_error (R; normalized PDF) and the
 # tlapmean update (then its output file must exist). So the plots show exactly the
-# observations used in the fit, and one reading of the files makes every plot.
+# observations used in the fit by default (data_selection), and one reading of the
+# files makes every plot.
 #   B before BC = hofx - ObsBias (or hofx),  O-B after BC = O - B - sum beta_k p_k
 # Templates in file names / paths: {expname_tag} {instrument} {type} {output_dir}
 # ({output_dir} = satbias_output.dir of the offline config).
@@ -23,6 +24,14 @@ beta0: null
 output_dir: null           # null = {output_dir} (satbias_output.dir of the offline config,
                            # the expname_tag folder); spatial maps in <output_dir>/spatial/<cycle>/
 
+# Observations of the plots (default of every plot; a plot's own data_selection wins):
+#   fit      = data_selection of the offline config (the observations of the fit)
+#   qc_pass  = a criterion name, or a list as data_selection of the offline config,
+#              e.g. [qc_pass] (all QC-passed) or [{name: qc_pass}, {name: cloud_consistent, ...}];
+#              [] = all valid values
+# Observations with no obs error (obs_error.ramp without the channel) are never used.
+data_selection: fit
+
 # Which plots to draw (true / false); the settings are in the block of the same name below.
 # A plot left out here is drawn if its block is there.
 plots:
@@ -39,6 +48,7 @@ plots:
 # predictors' correction (what the group has to fit; unweighted); grey: histogram of p.
 cloud_correction:
   file: cloud_correction_{group}_{instrument}.png
+  data_selection: null     # null = data_selection above; fit | qc_pass | [...]
   bin_width: null          # p bin width; a number, {group: number}, or null = about 40 bins
                            # over the p range of the first file (0.5-99.9 %)
   min_count: 20            # binned O-B shown for bins with at least this many observations
@@ -48,6 +58,7 @@ cloud_correction:
 # sum beta p per x bin, row 2 after BC with its conditional mean.
 density:
   file: omb_density_{instrument}.png
+  data_selection: null     # null = data_selection above; fit | qc_pass | [...]
   after_bc: true           # false: before BC row only
   x: null                  # cloud amount: {method, cloud, s26_bclr, clear_sky_group, fixed_bclr}
                            # as a ca predictor; null = obs_error.ca of the offline config (cloud:
@@ -61,6 +72,7 @@ density:
 # normalized_omb / plot_omb_dist histograms). Stats (N, mean, SD, RMS) over all samples.
 omb_pdf:
   file: omb_pdf_{instrument}.png
+  data_selection: null     # null = data_selection above; fit | qc_pass | [...]
   normalized: false        # true: (O-B) / obs error of the fit (obs_error), with N(0, 1)
   bin_width: null          # null = 0.5 K (0.1 if normalized)
   range: [-30, 30]         # [lo, hi] or {channel: [lo, hi]}; null = [-40, 40] K ([-8, 8] if normalized)
@@ -73,6 +85,7 @@ omb_pdf:
 # counted); mean / SD / min / max exact.
 boxplot:
   file: omb_boxplot_{instrument}.png
+  data_selection: null     # null = data_selection above; fit | qc_pass | [...]
   channels: null           # null = all channels with observations; or e.g. [8, 9, 10, 13]
   whis: 1.5                # whiskers at whis x IQR
   show_minmax: false       # true: dots at min / max beyond the whiskers (can stretch the axis)
@@ -93,6 +106,7 @@ boxplot:
 # range [lo, hi] (values outside not used), omb_ylim ([lo, hi] or {channel: [lo, hi]}).
 omb_vs_x:
   file: omb_vs_{name}_{instrument}.png
+  data_selection: null     # null = data_selection above; fit | qc_pass | [...]
   min_count: 20            # bins with at least this many observations
   show_sd: false           # true: +-1 SD band of O-B per bin
   variables:
@@ -120,8 +134,7 @@ spatial:
   #   experiment: hucc_hofx_forecast_H-rttov-baranQiQs_3km_for_baseline
   #   path_template: "{root}/{experiment}/Verification/fc/mean/{cycle}/{lead}hr/dbOut/obsout_hofx_ahi-cld_himawari9.h5"
   #   hofx_includes_bias: false
-  # samples: fit = data_selection of the offline config; or a list (same syntax; [] = all valid)
-  data_selection: fit
+  data_selection: null     # null = data_selection above; fit | qc_pass | [...]
   format: png
   dpi: 150
   plot:

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 '''
-Description: Diagnostics of an offline VarBC estimate (mpas_jedi_satbias_offline.py), on the
-             observations used in the fit: O-B before and after bias correction.
+Description: Diagnostics of an offline VarBC estimate (mpas_jedi_satbias_offline.py): O-B
+             before and after bias correction.
 Usage:       python post_bc_analysis.py post_bc_analysis.yaml
 
 The YAML names the offline config (offline_config); the obsout files, data_selection,
-predictors, obs error, groups and tlapmean are taken from it, so the samples are the ones
-of the fit. The coefficients beta are read from the satbias h5 the offline run wrote (or
-another one, `satbias`). With beta known, every plot needs a single reading of the files:
+predictors, obs error, groups and tlapmean are taken from it. The observations of each plot:
+data_selection of the plot, else the top-level one; `fit` (default) = the offline
+data_selection, or e.g. qc_pass / a list of criteria ([] = all valid values). The coefficients
+beta are read from the satbias h5 the offline run wrote (or another one, `satbias`). With beta
+known, every plot needs a single reading of the files (a mask per data_selection):
   B before BC = hofx - ObsBias (or hofx, hofx_includes_bias: false),  d = O - B
   after BC    : B + sum beta_k p_k,  O-B after BC = d - sum beta_k p_k
 
@@ -59,6 +61,16 @@ def opt(spec, key, default):
     '''spec[key], or default when it is left out or null (yaml `key: null` = default)'''
     v = (spec or {}).get(key)
     return default if v is None else v
+
+
+def selection(sel, ocfg):
+    '''(key, criteria, text) of a data_selection setting: fit / null = the offline config's;
+       a criterion name (e.g. qc_pass) or a list (as data_selection; [] = all valid values)'''
+    if sel is None or sel == 'fit':
+        crit = ocfg['criteria']
+        return 'fit', crit, "used in the fit (" + (", ".join(n for n, _ in crit) or "all valid") + ")"
+    crit = off.build_criteria([sel] if isinstance(sel, (str, dict)) else sel)
+    return repr(crit), crit, ", ".join(n for n, _ in crit) or "all valid"
 
 
 def _off(spec):
@@ -132,7 +144,7 @@ def count_axis(ax, centre, n, width):
 
 
 class Sample():
-    '''the observations of one channel in one file, used in the fit'''
+    '''the observations of one channel in one file (of one data_selection)'''
     def __init__(self, ich, o, d, P, beta, err, extra):
         self.ich, self.o, self.d, self.P, self.err, self.extra = ich, o, d, P, err, extra
         self.corr = beta @ P
@@ -273,11 +285,11 @@ class CloudCorrection():
             if tent is not None:
                 fig.suptitle(f"{instrument}: correction of {base} ({len(orders)} tents, max per "
                              f"channel {tent[2]}) = Σ β_j T_j(p) vs cloud effect p; grey: "
-                             "histogram of p", fontsize=10)
+                             f"histogram of p\nobservations {self.sel_txt}", fontsize=10)
             else:
                 fig.suptitle(f"{instrument}: correction of {base} (orders {orders}) = "
                              + " + ".join(f"β{o}·p" + (f"^{o}" if o != 1 else "") for o in orders)
-                             + " vs p; grey: histogram of p", fontsize=10)
+                             + f" vs p; grey: histogram of p\nobservations {self.sel_txt}", fontsize=10)
             fig.tight_layout()
             fname = outname.replace('{group}', base)
             fig.savefig(fname, dpi=130)
@@ -415,7 +427,7 @@ class Density():
         cb = fig.colorbar(mesh, ax=axes, shrink=0.85, pad=0.01)
         cb.set_label(f"log10 number per {self.bw:g} K × {self.bw:g} K bin")
         fig.suptitle(f"{instrument}: O−B vs {ca_label(self.x)} (O, B without BC), observations "
-                     f"used in the fit (data_selection; unweighted counts), {nfiles} files", fontsize=10)
+                     f"{self.sel_txt} (unweighted counts), {nfiles} files", fontsize=10)
         fig.savefig(outname, dpi=130)
         plt.close(fig)
         print("Saved density plot to", outname)
@@ -503,7 +515,7 @@ class OmbPdf():
                   for k in ('before', 'after'))
         fig.suptitle(f"{instrument}: PDF of " + ("(O−B) / obs error of the fit" if self.norm
                                                    else "O−B") +
-                     f" before / after BC, observations used in the fit, {nfiles} files"
+                     f" before / after BC, observations {self.sel_txt}, {nfiles} files"
                      + ("" if not out else
                         f"\nstats over all; {out:,} values outside the range "
                         + ("piled into the edge bins" if clip else "not drawn")), fontsize=10)
@@ -632,8 +644,8 @@ class Boxplot():
                              loc='left', fontsize=9.5)
                 if ic == 0:
                     ax.set_ylabel('BT [K]' if ir == 0 else 'O−B [K]')
-        fig.suptitle(f"{instrument}: O, B and O−B before / after BC, observations used in the fit "
-                     f"(data_selection), {nfiles} files\nbox: Q1–Q3, whiskers: {whis:g}×IQR, line: "
+        fig.suptitle(f"{instrument}: O, B and O−B before / after BC, observations "
+                     f"{self.sel_txt}, {nfiles} files\nbox: Q1–Q3, whiskers: {whis:g}×IQR, line: "
                      f"median, ×: mean" + (", dots: min / max beyond the whiskers" if minmax else "")
                      + f" (quantiles from {self.bw:g} K bins)", fontsize=10)
         fig.savefig(outname, dpi=130)
@@ -739,8 +751,8 @@ class OmbVsX():
             src = {'var': f"obsout {v.get('var')}", 'predictor': f"predictor {v.get('predictor')}",
                    'ca': ca_label(v.get('ca') or {})}[v['kind']]
             fig.suptitle(f"{instrument}: mean O−B before / after BC vs {v['name']} ({src}), bins "
-                         f"of {st.w:.3g}, n ≥ {min_count}; observations used in the fit, {nfiles} "
-                         "files; grey: histogram", fontsize=10)
+                         f"of {st.w:.3g}, n ≥ {min_count}; observations {self.sel_txt}, "
+                         f"{nfiles} files; grey: histogram", fontsize=10)
             fig.tight_layout()
             fname = outname.replace('{name}', v['name'])
             fig.savefig(fname, dpi=130)
@@ -913,11 +925,8 @@ class Spatial():
             incl = bool(data.get('hofx_includes_bias', ocfg['hofx_includes_bias']))
             groups['bias'] = groups['bias_file'] if incl else off.NO_BIAS
         self.cfg, self.incl = cfg, groups['bias'] != off.NO_BIAS
-        sel = opt(spec, 'data_selection', 'fit')
-        criteria = ocfg['criteria'] if sel in (None, 'fit') else off.build_criteria(sel or [])
-        self.sel_txt = ('as the fit: ' if sel in (None, 'fit') else '') + \
-            (", ".join(n for n, _ in criteria) or "all valid observations")
-        if groups == reader.groups and criteria is ocfg['criteria']:
+        key, criteria, self.sel_txt = selection(spec.get('data_selection'), ocfg)
+        if groups == reader.groups and key == 'fit':
             self.reader = reader
         else:
             self.reader = off.ObsoutReader(reader_file(cfg, fmt, self.cycles), groups,
@@ -1165,6 +1174,7 @@ def run_instrument(cfg, ocfg, instrument):
         print("beta0 (dashed curves):", b0)
 
     plots = []                                       # (module, file name, key)
+    sel0 = cfg.get('data_selection')                 # default of every plot (null: fit)
     blocks = (('cloud_correction', lambda s: CloudCorrection(s, reader, beta, beta0),
                'cloud_correction_{group}_{instrument}.png'),
               ('density', lambda s: Density(s, reader), 'omb_density_{instrument}.png'),
@@ -1176,8 +1186,13 @@ def run_instrument(cfg, ocfg, instrument):
         if spec is None or off._none_if_null(spec.get('file', default)) is None:
             continue
         name = spec.get('file', default).format(**dict(fmt, group='{group}', name='{name}'))
-        plots.append((make(spec), os.path.join(odir, name), key))
+        m = make(spec)
+        m.sel_key, m.criteria, m.sel_txt = selection(opt(spec, 'data_selection', sel0), ocfg)
+        print(f"  {key}: observations {m.sel_txt}")
+        plots.append((m, os.path.join(odir, name), key))
     sspec = enabled(cfg, 'spatial')
+    if sspec is not None and sspec.get('data_selection') is None:
+        sspec['data_selection'] = sel0
     spatial = Spatial(sspec, ocfg, reader, beta, fmt, satbias) if sspec is not None else None
     if not plots and spatial is None:
         print("Note: no plot enabled")
@@ -1191,40 +1206,51 @@ def run_instrument(cfg, ocfg, instrument):
 
 
 def one_pass(plots, reader, beta, fnames, instrument):
-    '''one reading of the fit files feeding every plot, then the plots'''
+    '''one reading of the files feeding every plot (a mask per data_selection), then the
+       plots; returns {selection key: (nch, 5) n, sum d, sum d^2, sum r, sum r^2}'''
     g = reader.groups
     nch = len(reader.channels)
-    stats = np.zeros((nch, 5))                       # n, sum d, sum d^2, sum r, sum r^2
+    sels = {'fit': (reader.criteria, selection(None, {'criteria': reader.criteria})[2])}
+    for m, _, _ in plots:                            # fit always: stats as the offline csv
+        sels.setdefault(m.sel_key, (m.criteria, m.sel_txt))
+    stats = {k: np.zeros((nch, 5)) for k in sels}
     for ifile, fname in enumerate(fnames):
         t0 = time.time()
         with h5py.File(fname, 'r') as f:
-            values, err, mask = reader._select(fname, f)
+            values, err, valid = reader._select(fname, f, criteria=[])
             ctx = off.FileContext(f, reader.groups, reader.channels)
+            masks = {k: valid & off.criteria_mask(ctx, c) for k, (c, _) in sels.items()}
             extra = {}
             for m, _, _ in plots:
                 if hasattr(m, 'extras'):
                     extra.update(m.extras(ctx, err.shape))
-        for ich in range(nch):
-            sel = mask[:, ich]
-            if not sel.any():
-                continue
-            o = values[g['obs']][sel, ich]
-            d = o - values[g['hofx']][sel, ich] + values[g['bias']][sel, ich]
-            s = Sample(ich, o, d, reader._predictors(values, sel, ich), beta[ich], err[sel, ich],
-                       {k: np.asarray(v)[sel, ich] for k, v in extra.items()})
-            stats[ich] += (d.size, d.sum(), d @ d, s.r.sum(), s.r @ s.r)
-            for m, _, _ in plots:
-                m.add(s)
-        print(f"[{time.strftime('%H:%M:%S')}] file {ifile + 1}: {time.time() - t0:.1f} s, "
-              f"kept {int(mask.sum())} (location x channel): {fname}", flush=True)
-    for ich, ch in enumerate(reader.channels):       # same as the offline csv omb_* columns
-        n = stats[ich, 0]
-        if n:
-            print(f"ch{ch}  N={int(n)}  MEAN(omb) {stats[ich, 1]/n:8.4f} -> {stats[ich, 3]/n:8.4f}"
-                  f"  RMS(omb) {np.sqrt(stats[ich, 2]/n):.4f} -> {np.sqrt(stats[ich, 4]/n):.4f}")
+        for key, mask in masks.items():
+            users = [m for m, _, _ in plots if m.sel_key == key]
+            for ich in range(nch):
+                sel = mask[:, ich]
+                if not sel.any():
+                    continue
+                o = values[g['obs']][sel, ich]
+                d = o - values[g['hofx']][sel, ich] + values[g['bias']][sel, ich]
+                s = Sample(ich, o, d, reader._predictors(values, sel, ich), beta[ich], err[sel, ich],
+                           {k: np.asarray(v)[sel, ich] for k, v in extra.items()})
+                stats[key][ich] += (d.size, d.sum(), d @ d, s.r.sum(), s.r @ s.r)
+                for m in users:
+                    m.add(s)
+        print(f"[{time.strftime('%H:%M:%S')}] file {ifile + 1}: {time.time() - t0:.1f} s, kept "
+              + ", ".join(f"{int(mk.sum())} {'fit' if k == 'fit' else sels[k][1]}"
+                          for k, mk in masks.items())
+              + f" (location x channel): {fname}", flush=True)
+    for key, st in stats.items():                    # fit: same as the offline csv omb_* columns
+        print(f"observations {sels[key][1]}:")
+        for ich, ch in enumerate(reader.channels):
+            n = st[ich, 0]
+            if n:
+                print(f"  ch{ch}  N={int(n)}  MEAN(omb) {st[ich, 1]/n:8.4f} -> {st[ich, 3]/n:8.4f}"
+                      f"  RMS(omb) {np.sqrt(st[ich, 2]/n):.4f} -> {np.sqrt(st[ich, 4]/n):.4f}")
     for m, name, key in plots:
         if key == 'density':
-            m.plot(name, instrument, len(fnames), stats)
+            m.plot(name, instrument, len(fnames), stats[m.sel_key])
         elif key == 'cloud_correction':
             m.plot(name, instrument)
         else:
