@@ -606,6 +606,7 @@ class ObsoutReader():
         self.monitor_rows = []                      # (cycle, predictor, channel, n, mean, std)
         self.curves = []                            # set by set_curves
         self.dens = None                            # set by set_density
+        self.box = None                             # set by set_boxplot
         nch = len(self.channels)
         self.fbias = dict(n=np.zeros(nch), s=np.zeros(nch), sa=np.zeros(nch))   # file ObsBias
 
@@ -739,20 +740,109 @@ class ObsoutReader():
         for j in range(P.shape[0]):
             st['sP'][:, j] += np.bincount(k, weights=P[j, inb], minlength=nx)
 
+    BOX_KEYS = ('O', 'B', 'Ba', 'd', 'da')          # O, B before / after BC, O-B before / after
+
+    def set_boxplot(self, spec):
+        '''boxplot: O, B before and after BC, and O-B before and after BC of the observations used
+           in the fit, per channel. Quartiles and whiskers from fixed fine-bin histograms (quartiles
+           to well within a bin, whiskers to two bins), mean / SD / min / max exact; after BC needs a second reading of the files'''
+        spec = spec or {}
+        if _none_if_null(spec.get('file')) is None:
+            return
+        bw = float(spec.get('bin_width', 0.05))
+        if not bw > 0:
+            raise ValueError("boxplot.bin_width must be > 0")
+        rngs = {}
+        for name, default in (('bt_hist_range', [100.0, 350.0]), ('omb_hist_range', [-150.0, 150.0])):
+            lo, hi = (float(v) for v in (spec.get(name) or default))
+            if not hi > lo:
+                raise ValueError(f"boxplot.{name}: [lo, hi] with hi > lo")
+            rngs[name] = (lo, hi)
+        lims = {'O': rngs['bt_hist_range'], 'B': rngs['bt_hist_range'], 'Ba': rngs['bt_hist_range'],
+                'd': rngs['omb_hist_range'], 'da': rngs['omb_hist_range']}
+        self.box = dict(bw=bw, lims=lims, ch={})
+        for ich in range(len(self.channels)):
+            self.box['ch'][ich] = {
+                k: dict(h=np.zeros(int(np.ceil((lims[k][1] - lims[k][0])/bw))), n=0, s=0.0, ss=0.0,
+                        lo=np.inf, hi=-np.inf, out=0) for k in self.BOX_KEYS}
+        print(f"Boxplot of O, B and O-B before / after BC, observations used in the fit "
+              f"(quartiles from {bw:g} K bins); O-B after BC from a second reading of the files")
+
+    def _box_add(self, ich, key, x):
+        st = self.box['ch'][ich][key]
+        if x.size == 0:
+            return
+        lo, hi = self.box['lims'][key]
+        nb = st['h'].size
+        k = np.floor((x - lo)/self.box['bw']).astype(np.int64)
+        st['out'] += int(((k < 0) | (k >= nb)).sum())
+        st['h'] += np.bincount(np.clip(k, 0, nb - 1), minlength=nb)   # outside: end bins
+        st['n'] += x.size
+        st['s'] += x.sum()
+        st['ss'] += x @ x
+        st['lo'], st['hi'] = min(st['lo'], x.min()), max(st['hi'], x.max())
+
+    def box_stats(self, ich, key, whis=1.5):
+        '''matplotlib bxp stats from the histogram: quartiles interpolated in the bin, whiskers
+           at the last non-empty bin inside whis * IQR, fliers = min / max if beyond'''
+        st = self.box['ch'][ich][key]
+        n = st['n']
+        if n == 0:
+            return None
+        h, bw = st['h'], self.box['bw']
+        lo0 = self.box['lims'][key][0]
+        c = np.cumsum(h)
+
+        def quant(q):
+            t = q*n
+            i = int(np.searchsorted(c, t))
+            i = min(i, h.size - 1)
+            prev = c[i - 1] if i > 0 else 0.0
+            v = lo0 + bw*(i + (t - prev)/h[i] if h[i] > 0 else i)
+            return float(np.clip(v, st['lo'], st['hi']))
+        q1, med, q3 = quant(0.25), quant(0.5), quant(0.75)
+        iqr = q3 - q1
+        lo_lim, hi_lim = q1 - whis*iqr, q3 + whis*iqr
+        left = lo0 + bw*np.arange(h.size)
+        nz = h > 0
+        a = nz & (left + bw > lo_lim)
+        b = nz & (left < hi_lim)
+        whislo = max(left[np.argmax(a)], lo_lim, st['lo']) if a.any() else q1
+        whishi = min(left[h.size - 1 - np.argmax(b[::-1])] + bw, hi_lim, st['hi']) if b.any() else q3
+        whislo, whishi = min(whislo, q1), max(whishi, q3)
+        m = st['s']/n
+        fl = [v for v in (st['lo'], st['hi']) if v < whislo or v > whishi]
+        return dict(q1=q1, med=med, q3=q3, whislo=whislo, whishi=whishi, mean=m,
+                    sd=float(np.sqrt(max(st['ss']/n - m*m, 0.0))), n=int(n), out=st['out'],
+                    fliers=np.array(fl))
+
+    def needs_second_reading(self):
+        return self.box is not None or (self.dens is not None and self.dens['after_bc'])
+
     def add_file_after(self, fname, results):
-        '''second reading of one file: histogram of O-B after BC (d - beta P) for the density plot'''
+        '''second reading of one file, with the new beta: O-B after BC (d - beta P) for the
+           density plot (after_bc) and B / O-B after BC for the boxplot'''
         g = self.groups
+        dens = self.dens['ch'] if self.dens is not None and self.dens['after_bc'] else {}
         with h5py.File(fname, "r") as f:
             values, err, mask = self._select(fname, f)
-        for ich, st in self.dens['ch'].items():
+        for ich in range(len(self.channels)):
+            if ich not in dens and self.box is None:
+                continue
             sel = mask[:, ich]
             if not sel.any():
                 continue
             P = self._predictors(values, sel, ich)
             d = values[g['obs']][sel, ich] - values[g['hofx']][sel, ich] + values[g['bias']][sel, ich]
-            x, ok = self._dens_x(values, sel, ich)
-            r = d - np.asarray(results[ich]['beta']) @ P
-            st['Ha'] += np.histogram2d(x[ok], r[ok], bins=[st['xe'], st['ye']])[0]
+            corr = np.asarray(results[ich]['beta']) @ P
+            r = d - corr
+            if ich in dens:
+                st = dens[ich]
+                x, ok = self._dens_x(values, sel, ich)
+                st['Ha'] += np.histogram2d(x[ok], r[ok], bins=[st['xe'], st['ye']])[0]
+            if self.box is not None:
+                self._box_add(ich, 'Ba', values[g['obs']][sel, ich] - r)
+                self._box_add(ich, 'da', r)
 
     def set_monitor(self, names):
         '''monitor_predictors: per-file mean / std of these predictors over the selected
@@ -878,6 +968,11 @@ class ObsoutReader():
                 self._curve_add(P, d, ich, values, sel)
             if self.dens is not None:
                 self._dens_add(P, d, ich, values, sel)
+            if self.box is not None:
+                o = values[g['obs']][sel, ich]
+                self._box_add(ich, 'O', o)
+                self._box_add(ich, 'B', o - d)
+                self._box_add(ich, 'd', d)
             if '__file_bias__' in values:
                 fb = values['__file_bias__'][sel, ich]
                 fb = fb[np.isfinite(fb) & (np.abs(fb) < FILL_ABS_MAX)]
@@ -1306,6 +1401,74 @@ def plot_density(obsout, results, outname, instrument, nfiles):
     print("Saved density plot to", outname)
 
 
+def plot_boxplot(obsout, spec, outname, instrument, nfiles):
+    '''boxplots after Okamoto (2017, QJRMS, Fig. 11) as in plot_omb_dist, one column per channel:
+       row 1 O, B before BC, B after BC; row 2 O-B before and after BC'''
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    whis = float(spec.get('whis', 1.5))
+    minmax = bool(spec.get('show_minmax', False))
+    chans = [ich for ich in range(len(obsout.channels)) if obsout.box['ch'][ich]['O']['n'] > 0]
+    want = spec.get('channels')
+    if want is not None:
+        chans = [ich for ich in chans if obsout.channels[ich] in [int(c) for c in want]]
+    if not chans:
+        print("Note: no observations for the boxplot: skipped")
+        return
+    rows = [(('O', 'O', '0.6'), ('B', 'B before BC', 'tab:blue'), ('Ba', 'B after BC', 'tab:red')),
+            (('d', 'O−B before BC', 'tab:blue'), ('da', 'O−B after BC', 'tab:red'))]
+
+    def ylim(name, ch):
+        v = spec.get(name)
+        v = v.get(ch, v.get(str(ch))) if isinstance(v, dict) else v
+        return None if v is None else (float(v[0]), float(v[1]))
+    ncol = len(chans)
+    fig, axes = plt.subplots(2, ncol, figsize=spec.get('figsize') or (max(3.0*ncol + 0.6, 9.0), 8.2),
+                             squeeze=False, constrained_layout=True)
+    for ic, ich in enumerate(chans):
+        ch = obsout.channels[ich]
+        for ir, row in enumerate(rows):
+            ax = axes[ir][ic]
+            stats, cols = [], []
+            for key, label, col in row:
+                s = obsout.box_stats(ich, key, whis)
+                if s is None:
+                    continue
+                s['label'] = f"{label}\nmean {s['mean']:.2f}\nSD {s['sd']:.2f}"
+                stats.append(s)
+                cols.append(col)
+            bp = ax.bxp(stats, widths=0.6, showmeans=True, showfliers=minmax, patch_artist=True,
+                        medianprops=dict(color='k', lw=2.0),
+                        meanprops=dict(marker='x', markeredgecolor='k', markersize=7),
+                        flierprops=dict(marker='.', markersize=4, markeredgecolor='0.35',
+                                        markerfacecolor='0.35'))
+            for patch, c in zip(bp['boxes'], cols):
+                patch.set_facecolor(c)
+                patch.set_alpha(0.55)
+                patch.set_edgecolor('k')
+            ax.tick_params(axis='x', labelsize=7.5)
+            ax.grid(axis='y', alpha=0.3)
+            if ir == 1:
+                ax.axhline(0.0, color='gray', lw=0.8, zorder=0)
+            lim = ylim('bt_ylim' if ir == 0 else 'omb_ylim', ch)
+            if lim:
+                ax.set_ylim(*lim)
+            out = sum(s['out'] for s in stats)
+            ax.set_title(f"ch{ch}  {'O / B' if ir == 0 else 'O−B'}  (N={stats[0]['n']:,})"
+                         + (f"\n{out:,} values beyond the histogram range" if out else ''),
+                         loc='left', fontsize=9.5)
+            if ic == 0:
+                ax.set_ylabel('BT [K]' if ir == 0 else 'O−B [K]')
+    fig.suptitle(f"{instrument}: O, B and O−B before / after BC, observations used in the fit "
+                 f"(data_selection), {nfiles} files\nbox: Q1–Q3, whiskers: {whis:g}×IQR, line: "
+                 f"median, ×: mean" + (", dots: min / max beyond the whiskers" if minmax else "")
+                 + f" (quantiles from {obsout.box['bw']:g} K bins)", fontsize=10)
+    fig.savefig(outname, dpi=130)
+    plt.close(fig)
+    print("Saved boxplot to", outname)
+
+
 # =========================================================
 # driver
 # =========================================================
@@ -1419,6 +1582,8 @@ def run_instrument(cfg, instrument):
     obsout.set_curves(ccfg)
     dcfg = cfg.get('density') or {}
     obsout.set_density(dcfg)
+    bcfg = cfg.get('boxplot') or {}
+    obsout.set_boxplot(bcfg)
     tlapmean = cfg.get('tlapmean') or {}
     if tlapmean.get('update', False):
         tlapmean_input = _none_if_null(tlapmean.get('input'))
@@ -1456,11 +1621,14 @@ def run_instrument(cfg, instrument):
         plot_correction_curves(obsout, bc.results, beta0,
                                os.path.join(output_dir, cname.format(**fmt_c)), instrument,
                                int(ccfg.get('min_count', 20)))
+    if obsout.needs_second_reading():
+        print("Reading the files again for O-B after BC (density after_bc / boxplot)")
+        for fname in obsout_fnames:
+            obsout.add_file_after(fname, bc.results)
+    if obsout.box is not None:
+        plot_boxplot(obsout, bcfg, os.path.join(output_dir, bcfg['file'].format(**fmt)),
+                     instrument, len(obsout_fnames))
     if obsout.dens is not None:
-        if obsout.dens['after_bc']:
-            print("Density plot: reading the files again for O-B after BC")
-            for fname in obsout_fnames:
-                obsout.add_file_after(fname, bc.results)
         plot_density(obsout, bc.results, os.path.join(output_dir, dcfg['file'].format(**fmt)),
                      instrument, len(obsout_fnames))
     bc.save(os.path.join(output_dir, out.get('h5', 'satbias_{instrument}.h5').format(**fmt)))
