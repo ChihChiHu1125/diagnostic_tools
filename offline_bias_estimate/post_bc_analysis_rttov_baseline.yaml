@@ -11,7 +11,7 @@
 # Templates in file names / paths: {expname_tag} {instrument} {type} {output_dir}
 # ({output_dir} = satbias_output.dir of the offline config).
 
-offline_config: mpas_jedi_satbias_offline_rttov_baseline.yaml   # relative to this yaml's directory, or absolute
+offline_config: mpas_jedi_satbias_offline_constant_onlyclear.yaml   # relative to this yaml's directory, or absolute
 
 instruments: null          # null = those of the offline config
 
@@ -111,7 +111,7 @@ omb_vs_x:
   show_sd: false           # true: +-1 SD band of O-B per bin
   variables:
     - {var: MetaData/sensorZenithAngle, bin_width: 2.0}
-    - {var: MetaData/sensorViewAngle, bin_width: 2.0}
+    - {compute: sec_zenith}
     - {var: MetaData/latitude, bin_width: 2.0}
     # - {predictor: lapseRate}
     - {ca: {method: H16, cloud: model}, name: ModelCldImpact_H16, bin_width: 1.0}
