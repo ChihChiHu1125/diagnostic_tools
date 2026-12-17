@@ -48,7 +48,7 @@ plots:
 # predictors' correction (what the group has to fit; unweighted); grey: histogram of p.
 cloud_correction:
   file: cloud_correction_{group}_{instrument}.png
-  data_selection: null     # null = data_selection above; fit | qc_pass | [...]
+  data_selection: fit      # the observations of the fit; null = data_selection above
   bin_width: null          # p bin width; a number, {group: number}, or null = about 40 bins
                            # over the p range of the first file (0.5-99.9 %)
   min_count: 20            # binned O-B shown for bins with at least this many observations
@@ -58,7 +58,7 @@ cloud_correction:
 # sum beta p per x bin, row 2 after BC with its conditional mean.
 density:
   file: omb_density_{instrument}.png
-  data_selection: null     # null = data_selection above; fit | qc_pass | [...]
+  data_selection: fit      # the observations of the fit; null = data_selection above
   after_bc: true           # false: before BC row only
   x: null                  # cloud amount: {method, cloud, s26_bclr, clear_sky_group, fixed_bclr}
                            # as a ca predictor; null = obs_error.ca of the offline config (cloud:
@@ -72,7 +72,7 @@ density:
 # normalized_omb / plot_omb_dist histograms). Stats (N, mean, SD, RMS) over all samples.
 omb_pdf:
   file: omb_pdf_{instrument}.png
-  data_selection: null     # null = data_selection above; fit | qc_pass | [...]
+  data_selection: qc_pass  # all QC-passed observations; null = data_selection above
   normalized: false        # true: (O-B) / obs error of the fit (obs_error), with N(0, 1)
   bin_width: null          # null = 0.5 K (0.1 if normalized)
   range: null              # [lo, hi] or {channel: [lo, hi]}; null = [-40, 40] K ([-8, 8] if normalized)
@@ -85,7 +85,7 @@ omb_pdf:
 # counted); mean / SD / min / max exact.
 boxplot:
   file: omb_boxplot_{instrument}.png
-  data_selection: null     # null = data_selection above; fit | qc_pass | [...]
+  data_selection: qc_pass  # all QC-passed observations; null = data_selection above
   channels: null           # null = all channels with observations; or e.g. [8, 9, 10, 13]
   whis: 1.5                # whiskers at whis x IQR
   show_minmax: false       # true: dots at min / max beyond the whiskers (can stretch the axis)
@@ -106,7 +106,7 @@ boxplot:
 # range [lo, hi] (values outside not used), omb_ylim ([lo, hi] or {channel: [lo, hi]}).
 omb_vs_x:
   file: omb_vs_{name}_{instrument}.png
-  data_selection: null     # null = data_selection above; fit | qc_pass | [...]
+  data_selection: qc_pass  # all QC-passed observations; null = data_selection above
   min_count: 20            # bins with at least this many observations
   show_sd: false           # true: +-1 SD band of O-B per bin
   variables:
@@ -130,7 +130,7 @@ spatial:
   #   {experiment: ..., path_template: ..., root: ..., lead: ..., templates: ...,
   #    hofx_includes_bias: false}   (keys left out: as the offline config)
   data: fit
-  data_selection: null     # null = data_selection above; fit | qc_pass | [...]
+  data_selection: qc_pass  # all QC-passed observations; null = data_selection above
   format: png
   dpi: 150
   plot:
