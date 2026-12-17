@@ -111,6 +111,7 @@ omb_vs_x:
   show_sd: false           # true: +-1 SD band of O-B per bin
   variables:
     - {var: MetaData/sensorZenithAngle, bin_width: 2.0}
+    - {var: MetaData/sensorViewAngle, bin_width: 2.0}
     - {var: MetaData/latitude, bin_width: 2.0}
     # - {predictor: lapseRate}
     - {ca: {method: H16, cloud: model}, name: ModelCldImpact_H16, bin_width: 1.0}
@@ -124,7 +125,7 @@ omb_vs_x:
 # beta from `satbias` above; predictors (and tlapmean) as in the offline config.
 spatial:
   cycles: [2024091700]     # a list, or {start, end, interval_hours}
-  channels: null           # rows; null = the channels with selected observations
+  channels: [8]            # rows; null = the channels with selected observations
   figures: {BT: true, OmB: true, terms: true}
   # files: fit = the obsout of the offline config; or another experiment / layout, e.g. forecasts:
   #   {experiment: ..., path_template: ..., root: ..., lead: ..., templates: ...,
