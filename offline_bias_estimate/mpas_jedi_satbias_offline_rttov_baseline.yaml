@@ -94,6 +94,13 @@ hofx_includes_bias: true
 #                 default name: <ca name>_tent_<j>, e.g. ModelCldImpact_tent_1 (not in UFO yet)
 #   - {compute: tent, method: H16, n: 7, max: {8: 7.0, 9: 14.0, 10: 21.0, 13: 70.0}}
 #                                                  -> ModelCldImpact_tent_1 ... _tent_7
+#   compute: sec_zenith   1 / cos(satellite zenith angle) (as Okamoto's predictor):
+#                   var: MetaData/sensorZenithAngle   (default; degrees; |angle| >= 90 or fill:
+#                                                      not used)
+#                   power: 1                      (1/cos)^power
+#                 default name: reciprocalCosineZenithAngle[_order_<power>]
+#   - {compute: sec_zenith}                       -> reciprocalCosineZenithAngle
+#   - {compute: sec_zenith, power: 2}             -> reciprocalCosineZenithAngle_order_2
 #   Observations with no valid value (e.g. missing ClearSkyHofX) are not used.
 #   NOTE: UFO does not know computed predictors: their coefficients are for offline use
 #   (e.g. a bias source in plot_omb_binned), not for a JEDI satbias input as they are.

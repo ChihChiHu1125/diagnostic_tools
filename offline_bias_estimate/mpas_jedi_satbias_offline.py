@@ -42,6 +42,8 @@ Predictors, two kinds (mixed freely in the `predictors` list):
         last one rises from c_(n-1) to max and stays 1 above. One YAML item gives n predictors
         <cloud name>_tent_<j> (ModelCldImpact_tent_1 ...). Same CA settings as ca, but
         cloud defaults to model; max per channel ({channel: value} or one value).
+    sec_zenith  1 / cos(satellite zenith angle), var (default MetaData/sensorZenithAngle,
+        degrees), to `power`; default name reciprocalCosineZenithAngle[_order_<power>]
   Adding a computed predictor: write f(ctx, **params) -> (nlocs, nchans) array, decorate it
   with @register_predictor("my_kind", default_name), use {compute: my_kind, ...} in the YAML.
   Observations with a non-finite predictor value are not used (for that channel).
@@ -414,6 +416,19 @@ def predictor_ca(ctx, method='O14', s26_bclr='clear_sky_hofx', clear_sky_group='
     cloud = ca_cloud(dict(cloud=cloud), 'predictors[ca]')
     return ca_from_file(ctx, *st, cloud=cloud) ** int(power)
 
+def _sec_zenith_name(p):
+    power = int(p.get('power', 1))
+    return "reciprocalCosineZenithAngle" + (f"_order_{power}" if power != 1 else "")
+
+@register_predictor('sec_zenith', _sec_zenith_name)
+def predictor_sec_zenith(ctx, var='MetaData/sensorZenithAngle', power=1):
+    '''1 / cos(satellite zenith angle) (var in degrees), to the power `power` (Okamoto et al.);
+       fill values or |angle| >= 90 deg: NaN (not used)'''
+    z = np.asarray(ctx.read2d(var), np.float64)
+    ok = np.isfinite(z) & (np.abs(z) < 90.0)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        return np.where(ok, 1.0/np.cos(np.radians(z)), np.nan) ** int(power)
+
 TENT_KEYS = ('n', 'max')
 
 def tent_settings(p, where):
@@ -481,6 +496,10 @@ def computed_text(kind, params):
         else:
             txt = ca_text(*st[:3])
         return txt + (f" ^ {p}" if p != 1 else "") + " [computed]"
+    if kind == 'sec_zenith':
+        p = int(params.get('power', 1))
+        return (f"1 / cos({params.get('var', 'MetaData/sensorZenithAngle')})" +
+                (f" ^ {p}" if p != 1 else "") + " [computed]")
     return f"{kind}({params}) [computed]"
 
 def order_groups(names, tents=False):
