@@ -8,4 +8,6 @@
 /PlotJacobianProfile/figures/
 /plot_mpas_diff/figs/
 /plot_omb_dist/figs/
-
+/plot_omb_binned/figs/
+*.png
+*.npz

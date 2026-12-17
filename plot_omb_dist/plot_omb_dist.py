@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """
-Multi-cycle OmB / normalized-OmB distribution for Himawari AHI channels.
+Multi-cycle OmB distribution for Himawari AHI channels.
 
   OmB            = ObsValue - model BT   (all variables: <group>/brightnessTemperature)
   model BT       = bias_correction: true  -> bias-corrected H(x)
@@ -9,22 +9,17 @@ Multi-cycle OmB / normalized-OmB distribution for Himawari AHI channels.
                     default, so raw H(x) = hofx - ObsBias)
   normalized OmB = OmB / EffectiveError/brightnessTemperature
   selection      : EffectiveQC/brightnessTemperature == qc_value (default 0)
-  CA             = (|B - Bclr| + |O - Bclr|) / 2, symmetric cloud impact (Okamoto et al.
-                   2014), B = H(x) and Bclr = ClearSkyHofX, both WITHOUT bias correction,
-                   or Bclr = fixed value per channel (ca.method: fixed)
 
 Figures (<tag> = BC|noBC_<first cycle>-<last cycle>_<lead>hr):
   <prefix>_OmB_<tag>        OmB histogram, one panel per channel
-  <prefix>_NormOmB_<tag>    normalized OmB histogram, one panel per channel
   <prefix>_scatter_<tag>    (plot.scatter.enabled) model BT (x) vs observed BT (y),
                             coloured by point density (log scale);
                             rows = experiments, columns = plot.scatter.channels
   <prefix>_boxplot_<tag>    (plot.boxplot.enabled) Okamoto (2017, QJRMS, Fig. 11)-style
                             boxplots of observed / model BT and of O-B; one row per
                             channel; optionally before QC (plot.boxplot.apply_qc: false)
-  <prefix>_CA-OmB_<tag>     (plot.cloud_impact.enabled) Okamoto (2017, Figs 3-4)-style
-                            density plot of CA (x) and O-B (y), coloured by log10(count);
-                            rows = experiments, columns = plot.cloud_impact.channels
+  (the CA vs O-B density plot and the normalized OmB histogram are in plot_omb_binned:
+   plot.density, plot.normalized_omb; the stats file still lists normalized OmB)
 
 Usage:
   python plot_omb_dist.py plot_omb_dist.yaml
@@ -100,47 +95,15 @@ def bias_text(cfg):
     return f"model BT NOT bias-corrected ({how})", "noBC"
 
 
-DEFAULT_FIXED_BCLR = {8: 234.0, 9: 246.0, 10: 258.8, 13: 292.0}   # K (btlim of SymmCldImpact)
-
-
-def clr_settings(cfg):
-    """(method, {ch: Bclr}) for the clear-sky BT in CA:
-    clear_sky_hofx -> Bclr = <clear_sky_group>/brightnessTemperature from the file
-    fixed          -> Bclr = one fixed value per channel (ca.fixed_bclr)"""
-    c = cfg.get("ca", {}) or {}
-    method = str(c.get("method", "clear_sky_hofx")).lower()
-    if method not in ("clear_sky_hofx", "fixed"):
-        raise ValueError(f"ca.method must be clear_sky_hofx or fixed, not {method}")
-    fixed = c.get("fixed_bclr") or DEFAULT_FIXED_BCLR
-    return method, {int(k): float(v) for k, v in fixed.items()}
-
-
-def clr_text(cfg, channels):
-    """(title text, file-name suffix) describing Bclr"""
-    method, fixed = clr_settings(cfg)
-    if method == "fixed":
-        vals = ", ".join(f"ch{ch} {fixed[ch]:g}" for ch in channels if ch in fixed)
-        return f"Bclr fixed ({vals} K)", "-fixedBclr"
-    return f"Bclr = {cfg.get('clear_sky_group', 'ClearSkyHofX')}", ""
-
-
-def read_file(path, channels, qc_value, cfg, need_ca=False):
+def read_file(path, channels, qc_value, cfg):
     """Return {ch: {RAW_KEYS: array}} for every point with valid obs and model BT in
     one file (before QC). qc_pass = EffectiveQC == qc_value and a valid
     EffectiveError > 0.
 
     Model BT ("hofx") is bias-corrected or not following `bias_correction`;
     `bias.hofx_includes_bias` says whether the hofx group already contains the bias
-    (JEDI default: hofx = H(x) + ObsBias).
-
-    need_ca -> also the symmetric cloud impact (Okamoto et al. 2014, 2017 Eq. 1)
-        CA = (|B - Bclr| + |O - Bclr|) / 2
-    always WITHOUT bias correction: B = H(x) without bias, Bclr = clear-sky H(x)
-    (`clear_sky_group`, default ClearSkyHofX; ca.method: clear_sky_hofx) or a fixed
-    value per channel (ca.method: fixed). CA = NaN where Bclr is missing."""
+    (JEDI default: hofx = H(x) + ObsBias)."""
     bc, bgroup, incl = bias_settings(cfg)
-    clr_group = cfg.get("clear_sky_group", "ClearSkyHofX")
-    clr_method, clr_fixed = clr_settings(cfg)
     with h5py.File(path, "r") as f:
         chan_list = np.asarray(f["Channel"][:]).astype(int)
         obs = np.asarray(f["ObsValue/" + GROUP_VAR][:], dtype=np.float64)
@@ -159,12 +122,6 @@ def read_file(path, channels, qc_value, cfg, need_ca=False):
                 print(f"WARNING: no {bkey} in {path}: taking hofx as it is "
                       f"(bias = 0) for both bias-corrected and raw model BT")
                 read_file._warned = True
-        clr = None
-        if need_ca and clr_method == "clear_sky_hofx":
-            ckey = f"{clr_group}/{GROUP_VAR}"
-            if ckey not in f:
-                raise KeyError(f"{ckey} (clear-sky BT for CA) not in {path}")
-            clr = np.asarray(f[ckey][:], dtype=np.float64)
 
     out = {}
     for ch in channels:
@@ -182,17 +139,8 @@ def read_file(path, channels, qc_value, cfg, need_ca=False):
         hm = h_bc if bc else h_raw
         valid = _ok(o) & _ok(h) & np.isfinite(hm)
         e_ok = _ok(e) & (e > 0.0)
-        d = {"obs": o[valid], "hofx": hm[valid], "err": e[valid],
-             "qc_pass": ((q == qc_value) & e_ok)[valid]}
-        if need_ca:
-            if clr is None:                         # ca.method: fixed
-                c = np.full_like(o, clr_fixed[ch])
-            else:
-                c = clr[:, i]
-                c = np.where(_ok(c), c, np.nan)
-            ca = 0.5 * (np.abs(h_raw - c) + np.abs(o - c))
-            d["ca"] = ca[valid]
-        out[ch] = d
+        out[ch] = {"obs": o[valid], "hofx": hm[valid], "err": e[valid],
+                   "qc_pass": ((q == qc_value) & e_ok)[valid]}
     return out
 
 
@@ -200,23 +148,21 @@ RAW_KEYS = ("obs", "hofx", "err", "qc_pass")
 
 
 def qc_view(raw):
-    """{ch: raw arrays} -> {ch: {omb, nomb, obs, hofx[, ca]}} for QC-passed points only."""
+    """{ch: raw arrays} -> {ch: {omb, nomb, obs, hofx}} for QC-passed points only."""
     out = {}
     for ch, d in raw.items():
         ok = d["qc_pass"]
         o, h = d["obs"][ok], d["hofx"][ok]
         omb = o - h
         out[ch] = {"omb": omb, "nomb": omb / d["err"][ok], "obs": o, "hofx": h}
-        if "ca" in d:
-            out[ch]["ca"] = d["ca"][ok]
     return out
 
 
-def collect(cfg, exp, cycles, channels, need_ca=False):
+def collect(cfg, exp, cycles, channels):
     """Read all cycles of one experiment; returns ({ch: {RAW_KEYS: array}}, used cycles)
     with every valid point (QC not applied yet, see qc_view)."""
     templates = dict(cfg.get("templates", {}) or {})
-    keys = RAW_KEYS + (("ca",) if need_ca else ())
+    keys = RAW_KEYS
     data = {ch: {k: [] for k in keys} for ch in channels}
     used, missing = [], []
     for cyc in cycles:
@@ -228,7 +174,7 @@ def collect(cfg, exp, cycles, channels, need_ca=False):
                 missing.append(cyc)
                 continue
             raise FileNotFoundError(path)
-        res = read_file(path, channels, int(cfg.get("qc_value", 0)), cfg, need_ca)
+        res = read_file(path, channels, int(cfg.get("qc_value", 0)), cfg)
         for ch, d in res.items():
             for k in keys:
                 data[ch][k].append(d[k])
@@ -253,16 +199,15 @@ def stats(x):
                 rms=float(np.sqrt(np.mean(x * x))))
 
 
-def plot_kind(kind, all_data, exps, channels, cfg, ncycles):
+def plot_omb_hist(all_data, exps, channels, cfg, ncycles):
     pcfg = cfg.get("plot", {}) or {}
-    kcfg = pcfg.get("omb" if kind == "omb" else "normalized_omb", {}) or {}
+    kcfg = pcfg.get("omb", {}) or {}
     # hist_range: range used for binning; xlim: displayed x-axis range.
     # ("range" kept as a backward-compatible alias of hist_range.)
-    default_rng = [-20.0, 20.0] if kind == "omb" else [-6.0, 6.0]
-    lo, hi = kcfg.get("hist_range", kcfg.get("range", default_rng))
+    lo, hi = kcfg.get("hist_range", kcfg.get("range", [-20.0, 20.0]))
     xlo, xhi = kcfg.get("xlim", [lo, hi])
     clip = bool(kcfg.get("clip_to_edges", True))
-    bw = float(kcfg.get("bin_width", 0.5 if kind == "omb" else 0.2))
+    bw = float(kcfg.get("bin_width", 0.5))
     bins = np.arange(lo, hi + 0.5 * bw, bw)
     density = bool(pcfg.get("density", True))
     log_y = bool(pcfg.get("log_y", False))
@@ -272,8 +217,8 @@ def plot_kind(kind, all_data, exps, channels, cfg, ncycles):
     nrows = int(np.ceil(len(channels) / ncols))
     figsize = pcfg.get("figsize", [5.5 * ncols, 4.0 * nrows])
 
-    xlabel = "OmB (K)" if kind == "omb" else "OmB / EffectiveError"
-    title = "OmB" if kind == "omb" else "Normalized OmB"
+    xlabel = "OmB (K)"
+    title = "OmB"
 
     fig, axes = plt.subplots(nrows, ncols, figsize=figsize, squeeze=False)
     colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
@@ -282,11 +227,11 @@ def plot_kind(kind, all_data, exps, channels, cfg, ncycles):
         ax = axes[ip // ncols][ip % ncols]
         lines = []
         for ie, exp in enumerate(exps):
-            x = all_data[exp["label"]][ch][kind]
+            x = all_data[exp["label"]][ch]["omb"]
             s = stats(x)
             c = colors[ie % len(colors)]
             if x.size:
-                xx = np.clip(x, lo, hi) if clip else x
+                xx = np.clip(x, bins[0], bins[-1]) if clip else x   # actual edges (float arange)
                 if style == "line":
                     # bin counts drawn as a line through bin centers
                     cnt, edges = np.histogram(xx, bins=bins, density=density)
@@ -299,10 +244,6 @@ def plot_kind(kind, all_data, exps, channels, cfg, ncycles):
                             lw=1.5, label=exp["label"])
             lines.append(f"{exp['label']}: N={s['n']:,}  mean={s['mean']:.3f}  "
                          f"std={s['std']:.3f}  rms={s['rms']:.3f}")
-        if kind == "nomb" and kcfg.get("gaussian", True) and density:
-            xg = np.linspace(min(lo, xlo), max(hi, xhi), 400)
-            ax.plot(xg, np.exp(-0.5 * xg ** 2) / np.sqrt(2 * np.pi),
-                    "k--", lw=1.0, label="N(0,1)")
         ax.axvline(0.0, color="gray", lw=0.8)
         ax.set_xlim(xlo, xhi)
         if log_y:
@@ -316,7 +257,7 @@ def plot_kind(kind, all_data, exps, channels, cfg, ncycles):
         ax.text(sx, 0.03, "\n".join(lines), transform=ax.transAxes,
                 va="bottom", ha=sha, fontsize=7.5, zorder=5,
                 bbox=dict(boxstyle="round", fc="white", ec="0.7", alpha=0.85))
-        if len(exps) > 1 or kind == "nomb":
+        if len(exps) > 1:
             ax.legend(loc="upper right", fontsize=8)
         ax.grid(alpha=0.3)
 
@@ -386,96 +327,6 @@ def _density_colorbar(fig, mesh, axes, ncols, llo, lhi, normalize):
                  else "log10(number per bin)")
     cb.ax.xaxis.set_major_formatter(plt.FormatStrFormatter("%g"))
     return cb
-
-
-def plot_cloud_impact(data, exps, cfg, ncycles):
-    """Density plot of the symmetric cloud impact CA (x) and O-B (y) after Okamoto
-    (2017, QJRMS 143:1517, Figs 3-4); colour = log10(number per bin).
-    CA = (|B - Bclr| + |O - Bclr|) / 2 is computed without bias correction; O-B
-    follows `bias_correction`. Rows = experiments, columns = channels.
-    `data` is {label: {ch: {obs, hofx, ca}}}, QC-selected or not (apply_qc)."""
-    pcfg = cfg.get("plot", {}) or {}
-    ccfg = pcfg.get("cloud_impact", {}) or {}
-    channels = [int(c) for c in ccfg.get("channels", [8, 9, 10, 13])]
-    apply_qc = bool(ccfg.get("apply_qc", True))
-    bw = float(ccfg.get("bin_width", 1.0))
-    xlo, xhi = [float(v) for v in ccfg.get("ca_range", [0.0, 70.0])]
-    ylo, yhi = [float(v) for v in ccfg.get("omb_range", [-50.0, 50.0])]
-    normalize = bool(ccfg.get("normalize", False))
-    cmap = scatter_cmap(ccfg.get("cmap", "okamoto"))
-    step = float(ccfg.get("level_step", 0.25))
-    bust = bool(ccfg.get("bust_lines", False))
-    bfac = float(ccfg.get("bust_factor", 1.8))
-    bca = float(ccfg.get("bust_ca_min", 3.0))
-    show_stats = bool(ccfg.get("show_stats", True))
-    nrows, ncols = len(exps), len(channels)
-    figsize = ccfg.get("figsize", [3.6 * ncols + 0.4, 3.0 * nrows + 1.5])
-
-    xe = np.arange(xlo, xhi + 0.5 * bw, bw)
-    ye = np.arange(ylo, yhi + 0.5 * bw, bw)
-    panels, vmax, vmin_pos = {}, 0.0, np.inf
-    for exp in exps:
-        for ch in channels:
-            d = data[exp["label"]][ch]
-            ok = np.isfinite(d["ca"])
-            ca, omb = d["ca"][ok], (d["obs"] - d["hofx"])[ok]
-            H, _, _ = np.histogram2d(ca, omb, bins=[xe, ye])
-            if normalize and ca.size:
-                H = H / ca.size
-            H[H == 0] = np.nan
-            if np.isfinite(H).any():
-                vmax = max(vmax, np.nanmax(H))
-                vmin_pos = min(vmin_pos, np.nanmin(H))
-            panels[(exp["label"], ch)] = (H, ca, omb, int((~ok).sum()))
-    llo, lhi, norm = density_norm(ccfg, vmax, vmin_pos, normalize, cmap, step)
-
-    fig, axes = plt.subplots(nrows, ncols, figsize=figsize, squeeze=False,
-                             constrained_layout=True)
-    mesh = None
-    letters = "abcdefghijklmnopqrstuvwxyz"
-    for ie, exp in enumerate(exps):
-        for ic, ch in enumerate(channels):
-            ax = axes[ie][ic]
-            H, ca, omb, nmiss = panels[(exp["label"], ch)]
-            with np.errstate(divide="ignore", invalid="ignore"):
-                logH = np.log10(H)
-            mesh = ax.pcolormesh(xe, ye, logH.T, cmap=cmap, norm=norm, rasterized=True)
-            ax.axhline(0.0, ls=(0, (4, 3)), color="0.35", lw=0.7, zorder=3)
-            if bust:                               # |O-B| = bfac * CA for CA > bca
-                xx = np.array([bca, xhi])
-                for s in (1, -1):
-                    ax.plot(xx, s * bfac * xx, ls=(0, (8, 4)), color="0.2", lw=0.9,
-                            zorder=3)
-            ax.set_xlim(xlo, xhi)
-            ax.set_ylim(ylo, yhi)
-            if show_stats:
-                if ca.size:
-                    txt = (f"N={ca.size:,}\nO-B mean={np.mean(omb):.2f}\n"
-                           f"O-B SD={np.std(omb):.2f}\nCA mean={np.mean(ca):.2f}")
-                else:
-                    txt = "N=0"
-                if nmiss:
-                    txt += f"\n(no Bclr: {nmiss:,})"
-                ax.text(0.97, 0.03, txt, transform=ax.transAxes, va="bottom", ha="right",
-                        fontsize=7, zorder=4,
-                        bbox=dict(boxstyle="round", fc="white", ec="0.7", alpha=0.8))
-            k = ie * ncols + ic
-            ax.set_title(f"({letters[k % 26]})  {exp['label']}  Band{ch}",
-                         loc="left", fontsize=10)
-            ax.set_xlabel("CA (K)" if ie == nrows - 1 else "")
-            ax.set_ylabel("O−B (K)" if ic == 0 else "")
-            ax.tick_params(direction="out")
-
-    qc = (f"EffectiveQC=={cfg.get('qc_value', 0)}" if apply_qc
-          else "before QC (all valid obs)")
-    extra = (f";  long dashed: |O−B| = {bfac:g} CA for CA > {bca:g} K" if bust else "")
-    fig.suptitle(f"AHI Himawari-9 symmetric cloud impact CA vs O−B  ({qc}, {ncycles} "
-                 f"cycles, lead {cfg.get('lead', 0)}h)\n"
-                 f"O−B: {bias_text(cfg)[0]};  CA = (|B−Bclr|+|O−Bclr|)/2 without bias "
-                 f"correction, {clr_text(cfg, channels)[0]}\ncolour: log10 number in {bw:g} K bins{extra}",
-                 fontsize=10.5)
-    _density_colorbar(fig, mesh, axes, ncols, llo, lhi, normalize)
-    return fig
 
 
 def plot_scatter(all_data, exps, cfg, ncycles):
@@ -677,15 +528,12 @@ def main():
     pcfg = cfg.get("plot", {}) or {}
     scfg = pcfg.get("scatter", {}) or {}
     bcfg = pcfg.get("boxplot", {}) or {}
-    ccfg = pcfg.get("cloud_impact", {}) or {}
     do_scatter = bool(scfg.get("enabled", False))
     do_box = bool(bcfg.get("enabled", False))
-    do_ca = bool(ccfg.get("enabled", False))
-    # boxplot / cloud-impact plot may need pre-QC data
+    # boxplot may need pre-QC data
     box_raw = do_box and not bool(bcfg.get("apply_qc", True))
-    ca_raw = do_ca and not bool(ccfg.get("apply_qc", True))
     read_channels = list(channels)
-    for on, sub in ((do_scatter, scfg), (do_box, bcfg), (do_ca, ccfg)):
+    for on, sub in ((do_scatter, scfg), (do_box, bcfg)):
         if on:
             read_channels += [int(c) for c in sub.get("channels", [8, 9, 10, 13])
                               if int(c) not in read_channels]
@@ -694,21 +542,19 @@ def main():
     btxt, btag = bias_text(cfg)
     print(f"cycles requested: {len(cycles)} ({cycles[0]} -> {cycles[-1]})")
     print(btxt)
-    if do_ca:
-        method, fixed = clr_settings(cfg)
-        ca_ch = [int(c) for c in ccfg.get("channels", [8, 9, 10, 13])]
-        miss = [ch for ch in ca_ch if ch not in fixed]
-        if method == "fixed" and miss:
-            raise KeyError(f"ca.fixed_bclr has no value for channel(s) {miss}")
-        print("CA: " + clr_text(cfg, ca_ch)[0])
+    if (pcfg.get("cloud_impact") or {}).get("enabled"):
+        print("NOTE: plot.cloud_impact was moved to plot_omb_binned.py (plot.density); "
+              "ignored here")
+    if pcfg.get("normalized_omb"):
+        print("NOTE: plot.normalized_omb was moved to plot_omb_binned.py "
+              "(plot.normalized_omb); ignored here")
 
     all_data, raw_data, ncyc = {}, {}, 0
     for exp in exps:
-        raw, used = collect(cfg, exp, cycles, read_channels, need_ca=do_ca)
+        raw, used = collect(cfg, exp, cycles, read_channels)
         all_data[exp["label"]] = qc_view(raw)
-        if box_raw or ca_raw:
-            keep = ("obs", "hofx") + (("ca",) if ca_raw else ())
-            raw_data[exp["label"]] = {ch: {k: d[k] for k in keep}
+        if box_raw:
+            raw_data[exp["label"]] = {ch: {k: d[k] for k in ("obs", "hofx")}
                                       for ch, d in raw.items()}
         del raw
         ncyc = max(ncyc, len(used))
@@ -722,12 +568,11 @@ def main():
     # BC / noBC in every file name
     tag = f"{btag}_{cycles[0]}-{cycles[-1]}_{cfg.get('lead', 0)}hr"
 
-    for kind, name in (("omb", "OmB"), ("nomb", "NormOmB")):
-        fig = plot_kind(kind, all_data, exps, channels, cfg, ncyc)
-        out = os.path.join(odir, f"{prefix}_{name}_{tag}.{fmt}")
-        fig.savefig(out, dpi=dpi)
-        plt.close(fig)
-        print(f"saved {out}")
+    fig = plot_omb_hist(all_data, exps, channels, cfg, ncyc)
+    out = os.path.join(odir, f"{prefix}_OmB_{tag}.{fmt}")
+    fig.savefig(out, dpi=dpi)
+    plt.close(fig)
+    print(f"saved {out}")
 
     if do_scatter:
         fig = plot_scatter(all_data, exps, cfg, ncyc)
@@ -739,14 +584,6 @@ def main():
     if do_box:
         fig = plot_boxplot(raw_data if box_raw else all_data, exps, cfg, ncyc)
         out = os.path.join(odir, f"{prefix}_boxplot_{tag}.{fmt}")
-        fig.savefig(out, dpi=dpi)
-        plt.close(fig)
-        print(f"saved {out}")
-
-    if do_ca:
-        fig = plot_cloud_impact(raw_data if ca_raw else all_data, exps, cfg, ncyc)
-        ctag = clr_text(cfg, ccfg.get("channels", [8, 9, 10, 13]))[1]
-        out = os.path.join(odir, f"{prefix}_CA{ctag}-OmB_{tag}.{fmt}")
         fig.savefig(out, dpi=dpi)
         plt.close(fig)
         print(f"saved {out}")
