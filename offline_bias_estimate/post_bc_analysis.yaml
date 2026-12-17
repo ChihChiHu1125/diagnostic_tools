@@ -101,7 +101,12 @@ boxplot:
 #   var: <obsout variable path>    e.g. MetaData/sensorZenithAngle (1-D or per channel)
 #   predictor: <coefficient name>  a predictor of the fit (values as in the fit)
 #   ca: {method, cloud, ...}       cloud amount as a ca predictor ({} = obs_error.ca, cloud both)
-# and optional: name (in the file name; default the last path element / predictor / ca name),
+#   compute: <kind>, <settings>    a computed predictor of the offline tool, computed here
+#                                  (need not be a predictor of the fit), e.g.
+#                                  {compute: sec_zenith} = 1 / cos(MetaData/sensorZenithAngle)
+#                                  ({compute: sec_zenith, var: ..., power: 2}); not tent
+# and optional: name (in the file name; default the last path element / predictor / ca /
+# computed predictor name),
 # bin_width (a number or {channel: number}; null = about 40 bins over the first file),
 # range [lo, hi] (values outside not used), omb_ylim ([lo, hi] or {channel: [lo, hi]}).
 omb_vs_x:

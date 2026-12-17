@@ -662,10 +662,23 @@ class OmbVsX():
         self.vars = []
         for i, v in enumerate(spec.get('variables') or []):
             v = dict(v)
-            kinds = [k for k in ('var', 'predictor', 'ca') if k in v]
+            kinds = [k for k in ('var', 'predictor', 'ca', 'compute') if k in v]
             if len(kinds) != 1:
-                raise ValueError(f"omb_vs_x.variables[{i}]: exactly one of var, predictor, ca")
+                raise ValueError(f"omb_vs_x.variables[{i}]: exactly one of var, predictor, ca, compute")
             kind = kinds[0]
+            if kind == 'compute':                    # a computed predictor of the offline tool,
+                ck = str(v['compute']).lower()       # computed here (need not be in the fit)
+                if ck not in off.COMPUTED_PREDICTORS or ck == 'tent':
+                    raise ValueError(f"omb_vs_x.variables[{i}]: compute {ck}: one of "
+                                     f"{sorted(k for k in off.COMPUTED_PREDICTORS if k != 'tent')}")
+                v['params'] = {k: x for k, x in v.items()
+                               if k not in ('compute', 'name', 'bin_width', 'range', 'omb_ylim')}
+                v['compute'] = ck
+                for k in list(v['params']):
+                    del v[k]
+                if ck == 'ca':
+                    v['params'] = check_ca(dict(v['params'] or ca_default(reader)),
+                                           f"omb_vs_x.variables[{i}]")
             if kind == 'predictor' and v['predictor'] not in reader.predictorNames:
                 raise ValueError(f"omb_vs_x.variables[{i}]: predictor {v['predictor']} not in "
                                  f"{reader.predictorNames}")
@@ -673,7 +686,9 @@ class OmbVsX():
                 v['ca'] = check_ca(dict(v['ca'] or ca_default(reader)), f"omb_vs_x.variables[{i}].ca")
                 v['ca'].setdefault('cloud', 'both')
             name = v.get('name') or (str(v['var']).split('/')[-1] if kind == 'var' else
-                                     v['predictor'] if kind == 'predictor' else off._ca_name(v['ca']))
+                                     v['predictor'] if kind == 'predictor' else
+                                     off.COMPUTED_PREDICTORS[v['compute']][1](v['params'])
+                                     if kind == 'compute' else off._ca_name(v['ca']))
             v.update(kind=kind, name=name, key=f"__x_{i}__",
                      range=lo_hi(v.get('range'), f"omb_vs_x.variables[{i}].range"))
             self.vars.append(v)
@@ -689,6 +704,9 @@ class OmbVsX():
                 out[v['key']] = np.where(np.abs(x) < off.FILL_ABS_MAX, x, np.nan)
             elif v['kind'] == 'ca':
                 out[v['key']] = as2d(off.predictor_ca(ctx, **v['ca']), shape)
+            elif v['kind'] == 'compute':
+                x = off.COMPUTED_PREDICTORS[v['compute']][0](ctx, **v['params'])
+                out[v['key']] = as2d(np.asarray(x, np.float64), shape)
         return out
 
     def add(self, s):
@@ -738,7 +756,8 @@ class OmbVsX():
                 ax.set_title(f"ch{chs[ich]}  N={int(n.sum()):,}" +
                              (f"  (not used: {self.nout[(i, ich)]:,})" if self.nout.get((i, ich)) else ''),
                              fontsize=9)
-                ax.set_xlabel(v['name'] + ('' if v['kind'] != 'ca' else ' [K]'), fontsize=8)
+                ax.set_xlabel(v['name'] + (' [K]' if 'ca' in (v['kind'], v.get('compute')) else ''),
+                              fontsize=8)
                 ax.set_ylabel('O−B [K]', fontsize=8)
                 ax.tick_params(labelsize=7)
                 lim = lo_hi(per_ch(v.get('omb_ylim'), chs[ich]), 'omb_vs_x omb_ylim')
@@ -749,7 +768,9 @@ class OmbVsX():
                                                         alpha=0.85))
             axes.flat[0].legend(fontsize=7, loc='upper left')
             src = {'var': f"obsout {v.get('var')}", 'predictor': f"predictor {v.get('predictor')}",
-                   'ca': ca_label(v.get('ca') or {})}[v['kind']]
+                   'ca': ca_label(v.get('ca') or {}),
+                   'compute': off.computed_text(v.get('compute'), v.get('params') or {}).replace(
+                       ' [computed]', '') + ' (computed)'}[v['kind']]
             fig.suptitle(f"{instrument}: mean O−B before / after BC vs {v['name']} ({src}), bins "
                          f"of {st.w:.3g}, n ≥ {min_count}; observations {self.sel_txt}, "
                          f"{nfiles} files; grey: histogram", fontsize=10)
