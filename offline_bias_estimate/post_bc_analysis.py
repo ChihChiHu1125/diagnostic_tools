@@ -21,6 +21,7 @@ satbias_output.dir of the offline config, i.e. the expname_tag folder):
                     minus the other predictors' correction (what the group fits), histogram of p
   density           2-D histogram of (cloud amount, O-B), before / after BC (Okamoto 2017)
   omb_pdf           PDF of O-B (or O-B / obs error) before and after BC
+  omb_pdf_normalized  the same for (O-B) / obs error of the offline config, with N(0, 1)
   boxplot           O, B before / after BC, O-B before / after BC (Okamoto 2017, Fig. 11)
   omb_vs_x          binned mean O-B before / after BC vs any variable (obsout variable,
                     predictor or cloud amount): what is left for another predictor
@@ -434,23 +435,23 @@ class Density():
 
 
 # =========================================================
-# omb_pdf: PDF of O-B (or O-B / err) before / after BC
+# omb_pdf, omb_pdf_normalized: PDF of O-B, (O-B) / err before / after BC
 # =========================================================
 class OmbPdf():
-    def __init__(self, spec, reader):
-        self.spec, self.reader = spec, reader
-        self.norm = bool(opt(spec, 'normalized', False))
+    def __init__(self, spec, reader, key='omb_pdf'):
+        self.spec, self.reader, self.key = spec, reader, key
+        self.norm = key == 'omb_pdf_normalized' or bool(opt(spec, 'normalized', False))
         self.bw = float(opt(spec, 'bin_width', 0.1 if self.norm else 0.5))
         self.ch = {}
         for ich, ch in enumerate(reader.channels):
             r = lo_hi(per_ch(spec.get('range') or ([-8.0, 8.0] if self.norm else [-40.0, 40.0]),
-                             ch), 'omb_pdf.range')
+                             ch), f'{key}.range')
             if r is None:
                 continue
             e = np.arange(r[0], r[1] + 0.5*self.bw, self.bw)
             self.ch[ich] = {k: dict(edges=e, cnt=np.zeros(len(e) - 1), under=0, over=0, n=0,
                                     s=0.0, ss=0.0) for k in ('before', 'after')}
-        print("omb_pdf: " + ("(O-B) / obs error of the fit" if self.norm else "O-B") +
+        print(f"{key}: " + ("(O-B) / obs error of the fit" if self.norm else "O-B") +
               f", {self.bw:g} bins")
 
     def add(self, s):
@@ -471,7 +472,7 @@ class OmbPdf():
         plt = _plt()
         chans = [ich for ich in self.ch if self.ch[ich]['before']['n'] > 0]
         if not chans:
-            print("Note: no observations for omb_pdf: skipped")
+            print(f"Note: no observations for {self.key}: skipped")
             return
         log_y = bool(opt(self.spec, 'log_y', True))
         clip = bool(opt(self.spec, 'clip_to_edges', False))
@@ -1134,7 +1135,8 @@ def load_config(fname):
     return cfg, off.load_config(oc)
 
 
-PLOT_KEYS = ('cloud_correction', 'density', 'omb_pdf', 'boxplot', 'omb_vs_x', 'spatial')
+PLOT_KEYS = ('cloud_correction', 'density', 'omb_pdf', 'omb_pdf_normalized', 'boxplot', 'omb_vs_x',
+             'spatial')
 
 
 def enabled(cfg, key):
@@ -1200,6 +1202,8 @@ def run_instrument(cfg, ocfg, instrument):
                'cloud_correction_{group}_{instrument}.png'),
               ('density', lambda s: Density(s, reader), 'omb_density_{instrument}.png'),
               ('omb_pdf', lambda s: OmbPdf(s, reader), 'omb_pdf_{instrument}.png'),
+              ('omb_pdf_normalized', lambda s: OmbPdf(s, reader, 'omb_pdf_normalized'),
+               'omb_pdf_normalized_{instrument}.png'),
               ('boxplot', lambda s: Boxplot(s, reader), 'omb_boxplot_{instrument}.png'),
               ('omb_vs_x', lambda s: OmbVsX(s, reader), 'omb_vs_{name}_{instrument}.png'))
     for key, make, default in blocks:

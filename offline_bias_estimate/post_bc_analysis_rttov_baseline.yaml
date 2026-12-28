@@ -38,6 +38,7 @@ plots:
   cloud_correction: true
   density: true
   omb_pdf: true
+  omb_pdf_normalized: true
   boxplot: true
   omb_vs_x: true
   spatial: true
@@ -76,6 +77,17 @@ omb_pdf:
   normalized: false        # true: (O-B) / obs error of the fit (obs_error), with N(0, 1)
   bin_width: null          # null = 0.5 K (0.1 if normalized)
   range: [-30, 30]         # [lo, hi] or {channel: [lo, hi]}; null = [-40, 40] K ([-8, 8] if normalized)
+  clip_to_edges: false     # true: values outside the range piled into the edge bins
+  log_y: true
+
+# PDF of (O-B) / obs error before and after BC, with N(0, 1) (dashed). obs error = obs_error of
+# the offline config (the R of the fit; ramp: depends on the cloud amount). SD near 1: the obs
+# error matches the O-B spread; > 1: too small, < 1: too large.
+omb_pdf_normalized:
+  file: omb_pdf_normalized_{instrument}.png
+  data_selection: qc_pass  # all QC-passed observations; null = data_selection above
+  bin_width: null          # null = 0.1
+  range: null              # [lo, hi] or {channel: [lo, hi]}; null = [-8, 8]
   clip_to_edges: false     # true: values outside the range piled into the edge bins
   log_y: true
 
