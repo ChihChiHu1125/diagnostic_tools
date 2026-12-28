@@ -11,7 +11,7 @@
 # Templates in file names / paths: {expname_tag} {instrument} {type} {output_dir}
 # ({output_dir} = satbias_output.dir of the offline config).
 
-offline_config: mpas_jedi_satbias_offline_constant_symtent_omb_5k.yaml   # relative to this yaml's directory, or absolute
+offline_config: mpas_jedi_satbias_offline_constant_onlyclearv2_0k.yaml   # relative to this yaml's directory, or absolute
 
 
 instruments: null          # null = those of the offline config
@@ -36,13 +36,13 @@ data_selection: fit
 # Which plots to draw (true / false); the settings are in the block of the same name below.
 # A plot left out here is drawn if its block is there.
 plots:
-  cloud_correction: false
-  density: false
-  omb_pdf: false
+  cloud_correction: true
+  density: true
+  omb_pdf: true
   omb_pdf_normalized: true
-  boxplot: false
-  omb_vs_x: false
-  spatial: false
+  boxplot: true
+  omb_vs_x: true
+  spatial: true
 
 # Correction of a predictor group: powers (<name>, <name>_order_2, ...; <name> itself needed,
 # e.g. ModelCldImpact + _order_2 + _order_3) -> sum beta_k p^k vs p; tents -> sum beta_j T_j(p)
