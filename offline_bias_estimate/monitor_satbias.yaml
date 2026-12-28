@@ -1,0 +1,31 @@
+# Config for monitor_satbias.py
+#   python monitor_satbias.py monitor_satbias.yaml
+#
+# Collects the VarBC coefficients (satbias_*.h5) and their variance (satbias_cov_*.h5) of every
+# cycle of an experiment into one h5 file.
+
+experiment: hucc_3dvar_regional_vbal_rttov_AllSky_AHI_allch_VarBC_constant   # or a list: one
+                                                                             # output per experiment
+instrument: ahi-cld_himawari9
+
+# Placeholders in the paths: {root} {experiment} {cycle}=YYYYMMDDHH {instrument}
+root: /scratch/users/industry/nea/hucc/regional_mpasjedi
+coef_file: "{root}/{experiment}/CyclingDA/{cycle}/dbOut/satbias_{instrument}.h5"
+cov_file:  "{root}/{experiment}/CyclingDA/{cycle}/dbOut/satbias_cov_{instrument}.h5"   # null: not read
+
+# {start, end, interval_hours}, a list of YYYYMMDDHH, or null = every cycle found on disk
+cycles:
+  start: 2024091615
+  end: 2024092106
+  interval_hours: 3
+skip_missing: true         # true: a missing file gives NaN at that cycle; false: stop
+
+# names in the group BiasCoefficients, or all = every predictor of the first file
+predictors:
+  - constant
+channels: null             # null = all channels of the first file, or e.g. [8, 9, 10, 13]
+
+# Placeholders: {experiment} {instrument}; relative paths start from the directory you run in
+output:
+  h5: satbias_monitor/{experiment}/satbias_monitor_{instrument}.h5
+  csv: null                # e.g. satbias_monitor/{experiment}/satbias_monitor_{instrument}.csv
