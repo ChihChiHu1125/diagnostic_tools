@@ -123,7 +123,8 @@ hofx_includes_bias: true
 #                    symmetricCloudImpactIR_order_3Predictor]
 predictors:
   - constantPredictor
-  - {var: MetaData/sensorZenithAngle, name: sensorZenithAngle}
+ # - {var: MetaData/sensorZenithAngle, name: sensorZenithAngle}
+  - {compute: zenith, offset: 45}
  # - thickness_200_50hPaPredictor
  # - thickness_850_300hPaPredictor
  # - {compute: ca, method: H16, cloud: model}
