@@ -201,6 +201,20 @@ def only_clear_clear(ctx, threshold, method='O14', clear_sky_group=CRITERION_CLE
     with np.errstate(invalid='ignore'):
         return valid & (np.abs(o - c) < thr) & (np.abs(b - c) < thr)
 
+@register_criterion('only_clear_clear_v2')
+def only_clear_clear_v2(ctx, threshold, method='O14', clear_sky_group=CRITERION_CLEAR_SKY_GROUP,
+                        fixed_bclr=None, cloud_type_var='MetaData/cloudType', cloud_type=0):
+    '''Observation clear by its cloud type, model clear by its BT: cloud_type_var is one of
+       cloud_type (one value or a list) and |modelBT - Bclr| < threshold. The observed BT is
+       not limited. threshold: one value or {channel: value}; Bclr follows method (O14 | H16).'''
+    if cloud_type_var not in ctx.hdf5:
+        raise KeyError(f"only_clear_clear_v2: no {cloud_type_var} in the obsout file (cloud_type_var)")
+    _, b, c, valid = criterion_bt(ctx, method, clear_sky_group, fixed_bclr, 'only_clear_clear_v2')
+    thr = per_channel(threshold, ctx.channels, 'only_clear_clear_v2.threshold')[None, :]
+    with np.errstate(invalid='ignore'):
+        return valid & np.isin(ctx.read2d(cloud_type_var), np.atleast_1d(cloud_type)) & \
+            (np.abs(b - c) < thr)
+
 @register_criterion('variable_range')
 def variable_range(ctx, var, min=None, max=None):
     '''min <= var <= max; either bound may be omitted.'''
