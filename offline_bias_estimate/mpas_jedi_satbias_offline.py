@@ -884,13 +884,14 @@ class SatbiasIO():
                             store[key][ich] = factor*values[j]
             for p in self.predictorNames:
                 old = LEGACY_NAMES.get(p)
-                if p not in hdf5['BiasCoefficients'] and old in hdf5['BiasCoefficients']:
+                if old and p not in hdf5['BiasCoefficients'] and old in hdf5['BiasCoefficients']:
                     print(f"Note: {p} not in {fname}, start from its coefficients under the "
                           f"earlier name {old}")
                     self.beta_dict[p] = self.beta_dict.pop(old)
                     self.err_dict[p] = self.err_dict.pop(old)
-            missing = [p for p in self.predictorNames if p not in hdf5['BiasCoefficients']
-                       and LEGACY_NAMES.get(p) not in hdf5['BiasCoefficients']]
+            have = set(hdf5['BiasCoefficients'].keys())
+            missing = [p for p in self.predictorNames if p not in have
+                       and LEGACY_NAMES.get(p) not in have]
             if missing:
                 print(f"Warning: predictors {missing} not in {fname}, use prior for them")
         print("Read initial satbias from", fname)
