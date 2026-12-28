@@ -11,7 +11,7 @@
 # Templates in file names / paths: {expname_tag} {instrument} {type} {output_dir}
 # ({output_dir} = satbias_output.dir of the offline config).
 
-offline_config: mpas_jedi_satbias_offline_constant_angle_onlyclear.yaml   # relative to this yaml's directory, or absolute
+offline_config: mpas_jedi_satbias_offline_constant_onlyclear_2p5k.yaml   # relative to this yaml's directory, or absolute
 
 instruments: null          # null = those of the offline config
 
